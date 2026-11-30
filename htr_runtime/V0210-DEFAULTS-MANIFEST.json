@@ -1,0 +1,16 @@
+{
+  "base_image": "ghcr.io/hawgauto/vllm-htr:v0.2.9",
+  "default_env": {
+    "ERNIE_DSPARK_DRAFT_FILTER": "1",
+    "ERNIE_FLASHINDEXER_DECODE": "1",
+    "PYTORCH_HIP_ALLOC_CONF": "garbage_collection_threshold:0.6",
+    "VLLM_ENABLE_V1_MULTIPROCESSING": "0",
+    "VLLM_SPARSE_INDEXER_MAX_LOGITS_MB": "128"
+  },
+  "image_digest": "ghcr.io/hawgauto/vllm-htr@sha256:de9dffb6b3640c7b15a8dde6203006525fe71b0f456668e13de3857706503363",
+  "image_tag": "ghcr.io/hawgauto/vllm-htr:v0.2.10",
+  "patched_files": {
+    "/opt/vllm-htr/python/vllm_ernie_htr/patches.py": "775338bd7f7150f298d3da3da215a993f8a96715ad8443dce997ee18133c2133"
+  },
+  "version": "0.2.10"
+}

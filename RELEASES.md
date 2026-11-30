@@ -1,5 +1,11 @@
 # vLLM HTR release history
 
+## v0.2.10 — Zero-Config ERNIE-5.5 Auto-Defaults
+
+- **Image:** `ghcr.io/hawgauto/vllm-htr@sha256:de9dffb6b3640c7b15a8dde6203006525fe71b0f456668e13de3857706503363` (alias `ghcr.io/hawgauto/vllm-htr:v0.2.10`)
+- **What's new:** Eliminates manual ERNIE-5.5 tuning flags by auto-configuring FlashIndexer `H=8` (when `<model>/flashindexer/` is present), `cc.mode=none`, right-sized `cudagraph_capture_sizes` matched to `(max_num_seqs, dspark)` (`[1,5,6]`, `[1,2,5,6,12]`, `[1..8]`), and baked Strix Halo env defaults (`PYTORCH_HIP_ALLOC_CONF=garbage_collection_threshold:0.6`, `VLLM_SPARSE_INDEXER_MAX_LOGITS_MB=128`, `ERNIE_DSPARK_DRAFT_FILTER=1`, `ERNIE_FLASHINDEXER_DECODE=1`) on top of `v0.2.9`'s `+2.27 GiB` memory reclamation. Strictly gated to ERNIE-5.5 (`Qwen3.8` untouched); explicit flags/env always override (`-e ERNIE55_AUTO_DEFAULTS=0` disables).
+- **Details:** [htr_runtime/releases/v0.2.10/README.md](htr_runtime/releases/v0.2.10/README.md)
+
 ## v0.2.9 — +2.27 GiB Unified-Memory Reclamation & 3.1x Faster Cold Boot
 
 - **Image:** `ghcr.io/hawgauto/vllm-htr@sha256:6a7b9c8607fa01591b5a90788367f69819aef6783ca1fb3d150d2570b11a80b4` (alias `ghcr.io/hawgauto/vllm-htr:v0.2.9`)

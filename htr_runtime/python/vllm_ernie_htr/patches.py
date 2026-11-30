@@ -957,8 +957,97 @@ def _patch_htr_native_policy_for_dspark() -> None:
     if orig is None or getattr(orig, "_ernie5_dspark", False):
         return
 
+    def _is_ernie55_args(args) -> bool:
+        import os as _os
+        model = getattr(args, "model", None) or getattr(args, "model_tag", None) or ""
+        if not isinstance(model, str) or not model:
+            return False
+        cfg_path = _os.path.join(model, "config.json")
+        if _os.path.isfile(cfg_path):
+            try:
+                with open(cfg_path, "rb") as _f:
+                    raw = _f.read()
+                return (b'"ernie5_5_moe"' in raw) or (b'"Ernie5_5_MoeForCausalLM"' in raw)
+            except OSError:
+                return False
+        return "ernie-5.5" in model.lower() or "ernie5_5" in model.lower()
+
+    def _apply_ernie55_auto_defaults(args) -> None:
+        import json as _json
+        import os as _os
+        if _os.environ.get("ERNIE55_AUTO_DEFAULTS", "1") == "0":
+            return
+        if not _is_ernie55_args(args):
+            return
+
+        applied = {}
+        # 1. Safe runtime env defaults (never override explicit user env)
+        for _ek, _ev in (
+            ("ERNIE_FLASHINDEXER_DECODE", "1"),
+            ("ERNIE_DSPARK_DRAFT_FILTER", "1"),
+            ("VLLM_SPARSE_INDEXER_MAX_LOGITS_MB", "128"),
+            ("PYTORCH_HIP_ALLOC_CONF", "garbage_collection_threshold:0.6"),
+        ):
+            if _ek not in _os.environ:
+                _os.environ[_ek] = _ev
+                applied[_ek] = _ev
+
+        # 2. Auto-enable FlashIndexer H=8 when <model>/flashindexer/ weights exist on disk
+        model = getattr(args, "model", None) or ""
+        fi_dir = _os.path.join(model, "flashindexer") if isinstance(model, str) and model else ""
+        has_fi = bool(
+            fi_dir
+            and _os.path.isdir(fi_dir)
+            and any(fn.endswith(".safetensors") for fn in _os.listdir(fi_dir))
+        )
+        if has_fi:
+            hfo = getattr(args, "hf_overrides", None)
+            if hfo is None:
+                args.hf_overrides = {"enable_flashindexer": True}
+                applied["enable_flashindexer"] = True
+            elif isinstance(hfo, dict) and "enable_flashindexer" not in hfo:
+                hfo = dict(hfo)
+                hfo["enable_flashindexer"] = True
+                args.hf_overrides = hfo
+                applied["enable_flashindexer"] = True
+
+        # 3. Default compilation_config.mode = 0 (NONE) & right-sized cudagraph_capture_sizes
+        cc = getattr(args, "compilation_config", None)
+        if cc is not None:
+            if getattr(cc, "mode", None) is None:
+                cc.mode = 0
+                applied["cc_mode"] = 0
+            if (
+                getattr(cc, "cudagraph_capture_sizes", None) is None
+                and not getattr(args, "enforce_eager", False)
+            ):
+                mns = int(getattr(args, "max_num_seqs", None) or 1)
+                spec = getattr(args, "speculative_config", None)
+                if isinstance(spec, dict) and spec.get("method") == "dspark":
+                    k = int(spec.get("num_speculative_tokens") or 5)
+                    if spec.get("enable_adaptive_verification"):
+                        base = set(range(1, k + 2))
+                        if mns > 1:
+                            base |= {mns, mns * (k + 1)}
+                        sizes = sorted(base)
+                    elif mns <= 1:
+                        sizes = sorted({1, k, k + 1})
+                    else:
+                        sizes = sorted({1, mns, k, k + 1, mns * (k + 1)})
+                else:
+                    sizes = [s for s in (1, 2, 4, 8, 16) if s <= mns]
+                    if mns not in sizes and mns <= 32:
+                        sizes.append(mns)
+                    sizes = sorted(sizes) or [1]
+                cc.cudagraph_capture_sizes = sizes
+                applied["cudagraph_capture_sizes"] = sizes
+
+        if applied:
+            print("ERNIE55_AUTO_DEFAULTS " + _json.dumps(applied, sort_keys=True), flush=True)
+
     @functools.wraps(orig)
     def prepare_engine_wrapped(args):
+        _apply_ernie55_auto_defaults(args)
         spec = args.speculative_config
         if isinstance(spec, dict) and spec.get("method") == "dspark":
             args.speculative_config = None

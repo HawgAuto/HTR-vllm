@@ -1,16 +1,25 @@
-# vLLM HTR — v0.2.9
+# vLLM HTR — v0.2.10
 
 Unified native HTR serving for **AMD Strix Halo / `gfx1151` (Radeon 8060S, 128 GB unified memory)** — serving **both** [**ERNIE-5.5-Flash-Preview-HTR**](https://huggingface.co/hstolte/ERNIE-5.5-Flash-Preview-HTR) (**280B MoE + DSpark-5**, **686 native Wave32 HIP kernels**, **`2.1×` faster cold prefill at `658–669 tok/s`**, **FlashIndexer `H=8`**, **filtered DSpark drafting**, **built-in `ernie55`/`ernie5` parsers**, **1M Pure FP8 & 2M+ NVFP4 KV pools**) and [**Qwen3.8-Flash-Next-HTR**](https://huggingface.co/hstolte/Qwen3.8-Flash-Next-HTR) (`v0.2.7` stack preserved intact) from a single zero-overlay container image built for models quantized with **[HTR v0.2.0 (Halo Trellis)](https://github.com/HawgAuto/HTR/tree/v0.2.0)**.
 
-[Run v0.2.9](htr_runtime/docs/optimized-serving.md) · [ERNIE-5.5-HTR Model](https://huggingface.co/hstolte/ERNIE-5.5-Flash-Preview-HTR) · [Qwen3.8-HTR Model](https://huggingface.co/hstolte/Qwen3.8-Flash-Next-HTR) · [HTR v0.2.0 Quantizer](https://github.com/HawgAuto/HTR/tree/v0.2.0) · [Release Notes](htr_runtime/releases/v0.2.9/README.md) · [Release History](RELEASES.md)
+[Run v0.2.10](htr_runtime/docs/optimized-serving.md) · [ERNIE-5.5-HTR Model](https://huggingface.co/hstolte/ERNIE-5.5-Flash-Preview-HTR) · [Qwen3.8-HTR Model](https://huggingface.co/hstolte/Qwen3.8-Flash-Next-HTR) · [HTR v0.2.0 Quantizer](https://github.com/HawgAuto/HTR/tree/v0.2.0) · [Release Notes](htr_runtime/releases/v0.2.10/README.md) · [Release History](RELEASES.md)
 
 ```sh
-docker pull ghcr.io/hawgauto/vllm-htr@sha256:6a7b9c8607fa01591b5a90788367f69819aef6783ca1fb3d150d2570b11a80b4
+docker pull ghcr.io/hawgauto/vllm-htr@sha256:de9dffb6b3640c7b15a8dde6203006525fe71b0f456668e13de3857706503363
 ```
 
-Version alias: `ghcr.io/hawgauto/vllm-htr:v0.2.9`. Standard `vllm serve` auto-detects Qwen3.8 vs ERNIE-5.5 and enables every native `gfx1151` Wave32 HIP optimization automatically with zero overlays.
+Version alias: `ghcr.io/hawgauto/vllm-htr:v0.2.10`. Standard `vllm serve` auto-detects Qwen3.8 vs ERNIE-5.5 and enables every native `gfx1151` Wave32 HIP optimization automatically with zero overlays.
 
-## What's new in v0.2.9
+## What's new in v0.2.10
+
+### Zero-Config ERNIE-5.5 Auto-Defaults (on top of v0.2.9's +2.27 GiB Reclamation)
+- **Zero boilerplate for ERNIE-5.5:** Automatically enables **FlashIndexer `H=8`** when `<model>/flashindexer/` exists, sets **`-cc.mode=none`**, right-sizes **`cudagraph_capture_sizes`** to `(max_num_seqs, dspark)` (`[1,5,6]`, `[1,2,5,6,12]`, `[1..8]`), and bakes Strix Halo env defaults (`PYTORCH_HIP_ALLOC_CONF=garbage_collection_threshold:0.6`, `VLLM_SPARSE_INDEXER_MAX_LOGITS_MB=128`, `ERNIE_DSPARK_DRAFT_FILTER=1`, `ERNIE_FLASHINDEXER_DECODE=1`). Explicit user flags always win; strictly isolated from Qwen3.8.
+
+Full manifests & notes: [v0.2.10 README](htr_runtime/releases/v0.2.10/README.md) · [V0210-DEFAULTS-MANIFEST.json](htr_runtime/V0210-DEFAULTS-MANIFEST.json) · [GitHub Release `htr-v0.2.10`](https://github.com/HawgAuto/vllm-htr/releases/tag/htr-v0.2.10).
+
+---
+
+## Preserved v0.2.9 baseline
 
 ### +2.27 GiB Unified-Memory Reclamation & 3.1x Faster Cold Boot (Strix Halo 128 GB)
 - **Default single-process `AsyncInprocClient` (`VLLM_ENABLE_V1_MULTIPROCESSING=0`):** Runs `EngineCore` on a dedicated thread inside `APIServer` for single-GPU (`DP=1`, `client_count=1`) serving — removing the duplicate `~1.32 GiB` Python/Torch/ROCm/vLLM/Aiter process and ZMQ IPC. Pass `-e VLLM_ENABLE_V1_MULTIPROCESSING=1` to opt out back to multi-process `AsyncMPClient`.
