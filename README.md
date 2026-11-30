@@ -2,7 +2,9 @@
 
 Unified native HTR serving for **AMD Strix Halo / `gfx1151` (Radeon 8060S, 128 GB unified memory)** — serving **both** [**ERNIE-5.5-Flash-Preview-HTR**](https://huggingface.co/hstolte/ERNIE-5.5-Flash-Preview-HTR) (**280B MoE + DSpark-5**, **686 native Wave32 HIP kernels**, **`2.1×` faster cold prefill at `658–669 tok/s`**, **FlashIndexer `H=8`**, **filtered DSpark drafting**, **built-in `ernie55`/`ernie5` parsers**, **1M Pure FP8 & 2M+ NVFP4 KV pools**) and [**Qwen3.8-Flash-Next-HTR**](https://huggingface.co/hstolte/Qwen3.8-Flash-Next-HTR) (`v0.2.7` stack preserved intact) from a single zero-overlay container image built for models quantized with **[HTR v0.2.0 (Halo Trellis)](https://github.com/HawgAuto/HTR/tree/v0.2.0)**.
 
-ERNIE-5.5 now computes rotary embeddings on demand in the target and DSpark draft. At 1M context, two small frequency vectors replace about 640 MiB of tables. Model weights and Qwen kernels are unchanged.
+ERNIE no longer loads AITER through the flash-attention import by default and skips the Qwen-only HC overlay. The original investigation estimated 300–400 MiB of host RAM savings from avoiding AITER; it did not measure AITER alone in a matched serving run. AITER remains in the shared image.
+
+Separately, ERNIE-5.5 computes rotary embeddings on demand in the target and DSpark draft. At 1M context, two small frequency vectors replace about 640 MiB of tables. Model weights and Qwen kernels are unchanged.
 
 [v0.2.12 release notes](htr_runtime/releases/v0.2.12/README.md) · [Serving guide](htr_runtime/docs/optimized-serving.md) · [Release history](RELEASES.md)
 

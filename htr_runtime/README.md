@@ -1,6 +1,6 @@
 # vLLM HTR runtime — v0.2.12
 
-[Current release: table-free ERNIE-5.5 RoPE](releases/v0.2.12/README.md) · [Serving guide](docs/optimized-serving.md). Older profiles below retain their original measurements.
+[ERNIE-5.5 memory savings: AITER and table-free RoPE](releases/v0.2.12/README.md) · [Serving guide](docs/optimized-serving.md). Older profiles below retain their original measurements.
 
 
 [Model and download](https://huggingface.co/hstolte/Qwen3.8-Flash-Next-HTR) · [Native serving guide](docs/optimized-serving.md) · [Older BF16 compatibility guide](docs/RUNNING-v0.2.0.md)

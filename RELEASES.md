@@ -1,8 +1,10 @@
 # vLLM HTR release history
 
-## v0.2.12 — Table-free RoPE for ERNIE-5.5
+## v0.2.12 — ERNIE-5.5 memory savings: AITER and table-free RoPE
 
-ERNIE-5.5 now computes rotary embeddings on demand in the target and DSpark draft. At 1M context, two small frequency vectors replace about 640 MiB of tables. Model weights and Qwen kernels are unchanged. [v0.2.12 release notes](htr_runtime/releases/v0.2.12/README.md)
+ERNIE no longer loads AITER through the flash-attention import by default and skips the Qwen-only HC overlay. The original investigation estimated 300–400 MiB of host RAM savings from avoiding AITER; it did not measure AITER alone in a matched serving run. AITER remains in the shared image.
+
+Separately, ERNIE-5.5 computes rotary embeddings on demand in the target and DSpark draft. At 1M context, two small frequency vectors replace about 640 MiB of tables. Model weights and Qwen kernels are unchanged. [v0.2.12 release notes](htr_runtime/releases/v0.2.12/README.md)
 
 ## v0.2.11 — Deep Unified-Memory Lean Pass & 0.50% Idle CPU
 
