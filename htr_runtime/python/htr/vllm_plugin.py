@@ -202,7 +202,8 @@ def install_quark_overlay():
     QuarkConfig.get_quant_method = get_quant_method
 
 
-install_quark_overlay()
+if os.environ.get("HTR_SKIP_QUARK_OVERLAY") != "1":
+    install_quark_overlay()
 
 
 def _current_htr_overlay():

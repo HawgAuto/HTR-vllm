@@ -38,13 +38,16 @@ def environment_defaults(env=None, *, root=ROOT, base_defaults=None):
     defaults = dict(base_defaults)
     defaults.update(json.loads((root/'runtime-env.json').read_text()))
     defaults['HTR_MOE_LOAD_WORKERS'] = '4'
+    _is_qwen = _is_qwen_htr_model()
     _plugins = (
         'htr,htr_moe,gp8hc,q38spec,htr_autotune_pin,htr_q38f,ernie_htr'
-        if _is_qwen_htr_model()
+        if _is_qwen
         else 'htr,ernie_htr'
     )
     defaults.update(DIRECT_W8A16='0', VLLM_ALLOW_LONG_MAX_MODEL_LEN='0',
                     VLLM_PLUGINS=_plugins)
+    if not _is_qwen:
+        defaults['HTR_SKIP_QUARK_OVERLAY'] = '1'
     for key, value in defaults.items():
         if key.startswith('DIRECT_QSA_UNION_') or key.startswith('DIRECT_QSA_NATIVE_'):
             continue

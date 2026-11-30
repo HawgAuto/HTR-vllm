@@ -1,0 +1,29 @@
+FROM ghcr.io/hawgauto/vllm-htr:v0.2.10
+
+USER root
+COPY src/compressor.py /opt/venv/lib/python3.14/site-packages/vllm/models/deepseek_v4/compressor.py
+COPY src/htr_native_policy.py /opt/vllm-htr/python/htr_native_policy.py
+COPY src/htr_vllm_plugin.py /opt/vllm-htr/python/htr/vllm_plugin.py
+COPY src/model.py /opt/vllm-htr/python/vllm_ernie_htr/model.py
+COPY VERSION /opt/vllm-htr/VERSION
+
+RUN rm -rf /opt/vllm-htr/python/__pycache__ /opt/vllm-htr/python/htr/__pycache__ /opt/vllm-htr/python/vllm_ernie_htr/__pycache__ && \
+    python3 -m py_compile \
+      /opt/venv/lib/python3.14/site-packages/vllm/models/deepseek_v4/compressor.py \
+      /opt/vllm-htr/python/htr_native_policy.py \
+      /opt/vllm-htr/python/htr/vllm_plugin.py \
+      /opt/vllm-htr/python/vllm_ernie_htr/model.py && \
+    chmod -R a+rX /opt/vllm-htr/python /opt/vllm-htr/VERSION
+
+COPY refresh_manifests.py /tmp/refresh_manifests.py
+RUN python3 /tmp/refresh_manifests.py && rm -f /tmp/refresh_manifests.py
+
+ENV ROCPROFILER_REGISTER_ENABLED=0 \
+    MALLOC_ARENA_MAX=2
+
+USER 1000:1000
+WORKDIR /workspace
+LABEL org.opencontainers.image.version="0.2.11" \
+      org.opencontainers.image.source="https://github.com/HawgAuto/vllm-htr" \
+      org.opencontainers.image.description="vllm-htr v0.2.11 — Deep unified-memory & idle-CPU lean pass: ROCPROFILER_REGISTER_ENABLED=0 (0.5% idle CPU), MALLOC_ARENA_MAX=2, shared HCA _compress_scratch (-144 MiB), ERNIE-5.5 Quark/aiter gating, post-load hygiene"
+ENTRYPOINT ["/opt/venv/bin/vllm", "serve"]

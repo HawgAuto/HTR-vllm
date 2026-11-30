@@ -1,0 +1,25 @@
+{
+  "version": "0.2.11",
+  "image": "ghcr.io/hawgauto/vllm-htr@sha256:4b4b47ab7fbc9b8210ef6a525805c7e4c3601c88b729d28cb5ea37eb7faf8a7c",
+  "tag": "ghcr.io/hawgauto/vllm-htr:v0.2.11",
+  "base": "ghcr.io/hawgauto/vllm-htr@sha256:de9dffb6b3640c7b15a8dde6203006525fe71b0f456668e13de3857706503363",
+  "changes": [
+    "ENV ROCPROFILER_REGISTER_ENABLED=0 baked in: eliminates ROCm idle profiler polling thread (~100% -> 0.50% of 1 CPU core idle over 10s post-inference); override with -e ROCPROFILER_REGISTER_ENABLED=1 for ROCprofiler tracing.",
+    "ENV MALLOC_ARENA_MAX=2 baked in: bounds glibc per-thread malloc arenas to eliminate hundreds of MiB of fragmented 64 MiB anonymous arenas.",
+    "vllm/models/deepseek_v4/compressor.py: share a single 4.0 MiB _compress_scratch FP32 GPU buffer across all 37 sequential HCA layers (-144 MiB DRM GTT and reduced allocator segment fragmentation).",
+    "htr_native_policy.py + htr/vllm_plugin.py: set HTR_SKIP_QUARK_OVERLAY=1 on non-Qwen (ERNIE-5.5) models so install_quark_overlay() does not run on ERNIE-5.5 while leaving Qwen3.8 untouched.",
+    "vllm_ernie_htr/model.py: post-load memory hygiene releases the 65K-entry hf_config.quantization_config['modules'] dict + gc.collect() + libc malloc_trim(0) + torch.cuda.empty_cache()."
+  ],
+  "verified_live_1m_nvfp4_hawg": {
+    "host_available_idle_gib": 4.22,
+    "host_available_post_5818tok_gib": 3.45,
+    "drm_gtt_idle_gib": 113.465,
+    "drm_total_idle_gib": 113.631,
+    "container_cpu_private_dirty_gib": 2.1,
+    "idle_cpu_10s_pct_of_1_core": 0.5,
+    "greedy_160tok_eff_tok_s": 43.9,
+    "chunked_5818tok_wall_s": 12.47,
+    "sse_ttft_s": 0.38,
+    "unit_tests_passed": "23/23 GDN/MTP/packaging + 3/3 plugin/quark isolation + verify_installation()"
+  }
+}

@@ -1,5 +1,11 @@
 # vLLM HTR release history
 
+## v0.2.11 — Deep Unified-Memory Lean Pass & 0.50% Idle CPU
+
+- **Image:** `ghcr.io/hawgauto/vllm-htr@sha256:4b4b47ab7fbc9b8210ef6a525805c7e4c3601c88b729d28cb5ea37eb7faf8a7c` (alias `ghcr.io/hawgauto/vllm-htr:v0.2.11`)
+- **What's new:** Bakes `ROCPROFILER_REGISTER_ENABLED=0` (cuts idle CPU from `~100%` of 1 core to **`0.50%`**; override with `=1` for ROCprofiler tracing) and `MALLOC_ARENA_MAX=2` directly into the image, shares a single `4 MiB` `_compress_scratch` GPU buffer across all 37 sequential HCA layers (`-144 MiB` DRM GTT), gates `install_quark_overlay()` off for non-Qwen (`ERNIE-5.5`) models, and runs post-load memory hygiene (`quantization_config["modules"]` clear + `gc.collect()` + `malloc_trim(0)` + `torch.cuda.empty_cache()`). Pushes live `1M NVFP4` host `available` RAM to **`4.22 GiB` idle / `3.45 GiB` post-5.8K prefill** (`+2.57 GiB` / `3.67×` vs `v0.2.8`), DRM total to **`113.63 GiB`** (`-1.22 GiB` vs `v0.2.8`), and container CPU `Private_Dirty` to **`2.10 GiB`** (`-45%` vs `v0.2.8`) with zero inference speed or quality regression.
+- **Details:** [htr_runtime/releases/v0.2.11/README.md](htr_runtime/releases/v0.2.11/README.md)
+
 ## v0.2.10 — Zero-Config ERNIE-5.5 Auto-Defaults
 
 - **Image:** `ghcr.io/hawgauto/vllm-htr@sha256:de9dffb6b3640c7b15a8dde6203006525fe71b0f456668e13de3857706503363` (alias `ghcr.io/hawgauto/vllm-htr:v0.2.10`)

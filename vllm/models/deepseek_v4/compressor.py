@@ -250,12 +250,18 @@ class DeepseekCompressor(nn.Module):
         )
         self._compress_scratch: torch.Tensor | None = None
         if self._use_two_stage_fused_compressor:
-            self._compress_scratch = torch.empty(
-                self.max_num_batched_tokens,
-                self.head_dim,
-                dtype=torch.float32,
-                device=self.device,
-            )
+            _sc_cache = globals().setdefault("_SHARED_COMPRESS_SCRATCH", {})
+            _sc_key = (self.max_num_batched_tokens, self.head_dim, str(self.device))
+            _sc_buf = _sc_cache.get(_sc_key)
+            if _sc_buf is None:
+                _sc_buf = torch.empty(
+                    self.max_num_batched_tokens,
+                    self.head_dim,
+                    dtype=torch.float32,
+                    device=self.device,
+                )
+                _sc_cache[_sc_key] = _sc_buf
+            self._compress_scratch = _sc_buf
 
         state_dtype = torch.float32
         self.ape = nn.Parameter(

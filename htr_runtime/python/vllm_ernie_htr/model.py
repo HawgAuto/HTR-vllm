@@ -985,5 +985,22 @@ class Ernie5_5ForCausalLM(nn.Module, SupportsPP, SupportsEagle3):
                     wm.get_simultaneous(*hpf5_workspace_specs(pcap, max(nv, 8192)))
         except Exception:
             pass
+        # Post-load memory hygiene: release 65K-entry quantization_config['modules'] dict + reclaim arenas/cache
+        try:
+            import ctypes as _ctypes
+            import gc as _gc
+            from vllm.config import get_current_vllm_config_or_none as _get_vc
+            _vc = _get_vc()
+            if _vc is not None:
+                _hc = getattr(getattr(_vc, "model_config", None), "hf_config", None)
+                _qc = getattr(_hc, "quantization_config", None)
+                if isinstance(_qc, dict) and "modules" in _qc:
+                    _qc["modules"] = {}
+            _gc.collect()
+            _ctypes.CDLL("libc.so.6").malloc_trim(0)
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+        except Exception:
+            pass
 
 
