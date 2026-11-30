@@ -164,6 +164,21 @@ class EngineCoreClient(ABC):
                 *client_args,
                 renderer=renderer,
             )
+        if (
+            not envs.VLLM_ENABLE_V1_MULTIPROCESSING
+            and parallel_config.data_parallel_size == 1
+            and client_count == 1
+            and not client_addresses
+        ):
+            logger.info(
+                "Using single-process AsyncInprocClient (VLLM_ENABLE_V1_MULTIPROCESSING=0)"
+            )
+            return AsyncInprocClient(
+                vllm_config=vllm_config,
+                executor_class=executor_class,
+                log_stats=log_stats,
+                renderer=renderer,
+            )
         return AsyncMPClient(
             *client_args,
             renderer=renderer,
@@ -2005,3 +2020,280 @@ class DPLBAsyncMPClient(DPAsyncMPClient):
             "[Elastic EP] Scale down completed, new data parallel size: %s",
             new_data_parallel_size,
         )
+
+
+class AsyncInprocClient(EngineCoreClient):
+    """Single-process async EngineCoreClient (VLLM_ENABLE_V1_MULTIPROCESSING=0).
+
+    Runs EngineCore on one dedicated worker thread inside the APIServer process
+    so ROCm/HIP context, model weights, KV cache, and HIP graph capture remain
+    thread-affine while eliminating the ~1.3 GiB duplicate APIServer/EngineCore
+    Python+Torch+ROCm+vLLM process footprint on single-GPU unified-memory hosts.
+    """
+
+    def __init__(
+        self,
+        vllm_config: VllmConfig,
+        executor_class: type[Executor],
+        log_stats: bool,
+        renderer: BaseRenderer | None = None,
+    ):
+        import concurrent.futures as _cf
+        import threading as _th
+        import types as _types
+        from collections import deque as _deque
+
+        self._cf = _cf
+        self.engine_ranks_managed = [0]
+        self.resources = _types.SimpleNamespace(engine_dead=False)
+        self._cmd_q: queue.Queue = queue.Queue()
+        self._stop = False
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._out_q: asyncio.Queue | None = None
+        self._pending_outputs: _deque = _deque()
+        self._out_lock = _th.Lock()
+        self._core: EngineCore | None = None
+        self._init_done = _th.Event()
+        self._init_exc: BaseException | None = None
+
+        self._thread = _th.Thread(
+            target=self._worker_loop,
+            args=(vllm_config, executor_class, log_stats),
+            name="EngineCoreInproc",
+            daemon=True,
+        )
+        self._thread.start()
+        self._init_done.wait()
+        if self._init_exc is not None:
+            self.resources.engine_dead = True
+            raise self._init_exc
+
+    def _push_output(self, item: Any) -> None:
+        with self._out_lock:
+            if self._loop is not None and self._out_q is not None:
+                try:
+                    self._loop.call_soon_threadsafe(self._out_q.put_nowait, item)
+                except RuntimeError:
+                    pass
+            else:
+                self._pending_outputs.append(item)
+
+    def _worker_loop(
+        self,
+        vllm_config: VllmConfig,
+        executor_class: type[Executor],
+        log_stats: bool,
+    ) -> None:
+        try:
+            core = EngineCore(vllm_config, executor_class, log_stats)
+            self._core = core
+        except BaseException as exc:
+            self._init_exc = exc
+            self._init_done.set()
+            return
+        self._init_done.set()
+
+        try:
+            while not self._stop:
+                has_work = core.scheduler.has_unfinished_requests() or bool(
+                    getattr(core, "batch_queue", None)
+                )
+                if not has_work:
+                    try:
+                        cmd = self._cmd_q.get(timeout=0.5)
+                    except queue.Empty:
+                        continue
+                    self._handle_cmd(core, cmd)
+
+                while not self._stop:
+                    try:
+                        cmd = self._cmd_q.get_nowait()
+                    except queue.Empty:
+                        break
+                    self._handle_cmd(core, cmd)
+
+                if self._stop:
+                    break
+
+                if core.scheduler.has_unfinished_requests() or bool(
+                    getattr(core, "batch_queue", None)
+                ):
+                    outputs, model_executed = core.step_fn()
+                    core.post_step(model_executed=model_executed)
+                    if outputs:
+                        for out in outputs.values():
+                            if out is not None and (
+                                out.outputs
+                                or out.scheduler_stats is not None
+                                or getattr(out, "wave_complete", None) is not None
+                            ):
+                                self._push_output(out)
+        except BaseException as exc:
+            logger.exception("AsyncInprocClient worker loop crashed: %s", exc)
+            self.resources.engine_dead = True
+            self._push_output(EngineDeadError(str(exc)))
+        finally:
+            self.resources.engine_dead = True
+            try:
+                core.shutdown()
+            except Exception:
+                logger.exception("Error shutting down inproc EngineCore")
+            self._push_output(EngineDeadError("EngineCoreInproc shut down"))
+
+    def _handle_cmd(self, core: EngineCore, cmd: tuple) -> None:
+        kind, payload, fut = cmd
+        try:
+            if kind == "STOP":
+                self._stop = True
+                if fut is not None:
+                    fut.set_result(None)
+                return
+            if kind == "ADD":
+                req, wave = core.preprocess_add_request(payload)
+                core.add_request(req, wave)
+                if fut is not None:
+                    fut.set_result(None)
+                return
+            if kind == "ABORT":
+                if payload:
+                    core.abort_requests(payload)
+                if fut is not None:
+                    fut.set_result(None)
+                return
+            if kind == "CALL":
+                res = payload(core)
+                if fut is not None:
+                    fut.set_result(res)
+                return
+        except BaseException as exc:
+            if fut is not None and not fut.done():
+                fut.set_exception(exc)
+            else:
+                logger.exception("Unhandled error in AsyncInprocClient cmd %s", kind)
+
+    async def _call_async(self, fn: Callable[[EngineCore], Any]) -> Any:
+        if self.resources.engine_dead:
+            raise EngineDeadError("EngineCoreInproc is dead")
+        fut = self._cf.Future()
+        self._cmd_q.put(("CALL", fn, fut))
+        return await asyncio.wrap_future(fut)
+
+    async def get_output_async(self) -> EngineCoreOutputs:
+        with self._out_lock:
+            if self._out_q is None:
+                self._loop = asyncio.get_running_loop()
+                self._out_q = asyncio.Queue()
+                while self._pending_outputs:
+                    self._out_q.put_nowait(self._pending_outputs.popleft())
+            out_q = self._out_q
+        item = await out_q.get()
+        if isinstance(item, BaseException):
+            raise item
+        return item
+
+    async def add_request_async(self, request: EngineCoreRequest) -> None:
+        if self.resources.engine_dead:
+            raise EngineDeadError("EngineCoreInproc is dead")
+        self._cmd_q.put(("ADD", request, None))
+
+    async def abort_requests_async(self, request_ids: list[str]) -> None:
+        if request_ids and not self.resources.engine_dead:
+            self._cmd_q.put(("ABORT", list(request_ids), None))
+
+    async def get_supported_tasks_async(self) -> tuple[SupportedTask, ...]:
+        return await self._call_async(lambda c: c.get_supported_tasks())
+
+    async def profile_async(
+        self, is_start: bool = True, profile_prefix: str | None = None
+    ) -> None:
+        await self._call_async(lambda c: c.profile(is_start, profile_prefix))
+
+    async def reset_mm_cache_async(self) -> None:
+        await self._call_async(lambda c: c.reset_mm_cache())
+
+    async def reset_prefix_cache_async(
+        self, reset_running_requests: bool = False, reset_connector: bool = False
+    ) -> bool:
+        return await self._call_async(
+            lambda c: c.reset_prefix_cache(reset_running_requests, reset_connector)
+        )
+
+    async def reset_encoder_cache_async(self) -> None:
+        await self._call_async(lambda c: c.reset_encoder_cache())
+
+    async def sleep_async(self, level: int = 1, mode: PauseMode = "abort") -> None:
+        await self._call_async(lambda c: c.sleep(level, mode))
+
+    async def release_kv_cache_memory_async(self) -> None:
+        await self._call_async(lambda c: c.release_kv_cache_memory())
+
+    async def wake_up_async(self, tags: list[str] | None = None) -> bool:
+        return await self._call_async(lambda c: c.wake_up(tags))
+
+    async def is_sleeping_async(self) -> bool:
+        return await self._call_async(lambda c: c.is_sleeping())
+
+    async def add_lora_async(self, lora_request: LoRARequest) -> bool:
+        return await self._call_async(lambda c: c.add_lora(lora_request))
+
+    async def remove_lora_async(self, lora_id: int) -> bool:
+        return await self._call_async(lambda c: c.remove_lora(lora_id))
+
+    async def list_loras_async(self) -> set[int]:
+        return await self._call_async(lambda c: c.list_loras())
+
+    async def pin_lora_async(self, lora_id: int) -> bool:
+        return await self._call_async(lambda c: c.pin_lora(lora_id))
+
+    async def save_sharded_state_async(
+        self, path: str, pattern: str | None = None, max_size: int | None = None
+    ) -> None:
+        await self._call_async(lambda c: c.save_sharded_state(path, pattern, max_size))
+
+    async def collective_rpc_async(
+        self,
+        method: str | Callable[..., _R],
+        timeout: float | None = None,
+        args: tuple = (),
+        kwargs: dict[str, Any] | None = None,
+    ) -> list[_R]:
+        return await self._call_async(
+            lambda c: c.collective_rpc(method, timeout, args, kwargs)
+        )
+
+    async def set_weight_version_async(self, new_version: str) -> None:
+        await self._call_async(lambda c: c.set_weight_version(new_version))
+
+    async def get_weight_version_async(self) -> str:
+        return await self._call_async(lambda c: c.get_weight_version())
+
+    async def pause_scheduler_async(
+        self, mode: PauseMode = "abort", clear_cache: bool = True
+    ) -> None:
+        await self._call_async(
+            lambda c: c.pause_scheduler(mode=mode, clear_cache=clear_cache)
+            if hasattr(c, "pause_scheduler")
+            else None
+        )
+
+    async def resume_scheduler_async(self) -> None:
+        await self._call_async(
+            lambda c: c.resume_scheduler() if hasattr(c, "resume_scheduler") else None
+        )
+
+    async def is_scheduler_paused_async(self) -> bool:
+        return await self._call_async(
+            lambda c: c.is_scheduler_paused() if hasattr(c, "is_scheduler_paused") else False
+        )
+
+    async def get_status(self) -> dict[str, Any]:
+        return {"mode": "inproc", "dead": self.resources.engine_dead}
+
+    def dp_engines_running(self) -> bool:
+        return False
+
+    def shutdown(self, timeout: float | None = None) -> None:
+        if not self._stop:
+            self._stop = True
+            self._cmd_q.put(("STOP", None, None))
+            self._thread.join(timeout=timeout if timeout is not None else 15.0)

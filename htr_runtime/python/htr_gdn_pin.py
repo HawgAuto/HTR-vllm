@@ -130,3 +130,56 @@ def install():
     th.cached_autotune = cached
     _log("ACTIVE", source_sha256=SOURCE_SHA256, xblock=selected_xblock())
     return True
+
+
+_TARGET_MOD = "torch._inductor.runtime.triton_heuristics"
+
+
+class _LazyGdnPinFinder:
+    """Defer importing torch/triton until torch._inductor.runtime.triton_heuristics is actually imported."""
+    _busy = False
+
+    def find_spec(self, fullname, path, target=None):
+        if fullname != _TARGET_MOD or self._busy:
+            return None
+        self._busy = True
+        try:
+            import importlib.util
+            orig_spec = None
+            for finder in sys.meta_path:
+                if finder is self:
+                    continue
+                if hasattr(finder, "find_spec"):
+                    orig_spec = finder.find_spec(fullname, path, target)
+                    if orig_spec is not None:
+                        break
+            if orig_spec is None or orig_spec.loader is None:
+                return orig_spec
+            orig_loader = orig_spec.loader
+
+            class _PostExecLoader:
+                def create_module(self, spec):
+                    return orig_loader.create_module(spec) if hasattr(orig_loader, "create_module") else None
+
+                def exec_module(self, module):
+                    orig_loader.exec_module(module)
+                    sys.modules[fullname] = module
+                    install()
+
+            orig_spec.loader = _PostExecLoader()
+            return orig_spec
+        finally:
+            self._busy = False
+
+
+def install_lazy():
+    """Register lazy hook from .pth without importing torch/triton in APIServer or resource_tracker."""
+    enabled = os.environ.get("HTR_GDN_XBLOCK1", "0")
+    if enabled == "0":
+        return False
+    _require(enabled == "1", "HTR_GDN_XBLOCK1 (expected 0 or 1)")
+    if _TARGET_MOD in sys.modules:
+        return install()
+    if not any(isinstance(f, _LazyGdnPinFinder) for f in sys.meta_path):
+        sys.meta_path.insert(0, _LazyGdnPinFinder())
+    return True

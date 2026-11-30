@@ -153,6 +153,18 @@ def _woa_scratch(dev: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
 
 
 def _woa_prefill_scratch(dev: torch.device, T: int) -> tuple[torch.Tensor, torch.Tensor]:
+    try:
+        from vllm.v1.worker.workspace import current_workspace_manager, is_workspace_manager_initialized
+        if is_workspace_manager_initialized() and not torch.cuda.is_current_stream_capturing():
+            wm = current_workspace_manager()
+            specs = [((T, 8, 4096), torch.float16), ((T, 8), torch.float32)]
+            need_bytes = sum(((int(torch.Size(sh).numel()) * dt.itemsize + 255) // 256) * 256 for sh, dt in specs)
+            cur_ws = wm._current_workspaces[wm._get_workspace_id()]
+            if (not wm.is_locked()) or wm._workspace_size_bytes(cur_ws) >= need_bytes:
+                xt, tok = wm.get_simultaneous(*specs)
+                return xt, tok
+    except Exception:
+        pass
     key = str(dev)
     pair = _WOA_PREFILL_SCRATCH.get(key)
     if pair is None or pair[0].shape[0] < T:
@@ -417,9 +429,16 @@ class Ernie5_5HCAAttention(DeepseekV4ROCMAiterMLAAttention):
         self._woa_packed: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None = None
         self._woa_sp16: bool = False
         try:
-            _hca_cs = getattr(getattr(self, "rotary_emb", None), "cos_sin_cache", None)
-            if _hca_cs is not None and globals().get("_ERNIE5_TARGET_HCA_COS_SIN") is None:
-                globals()["_ERNIE5_TARGET_HCA_COS_SIN"] = _hca_cs
+            _hca_re = getattr(self, "rotary_emb", None)
+            _hca_cs = getattr(_hca_re, "cos_sin_cache", None)
+            if _hca_cs is not None:
+                _mml = int(getattr(vllm_config.model_config, "max_model_len", _hca_cs.shape[0]) or _hca_cs.shape[0])
+                _cap = min(_hca_cs.shape[0], _mml + 256)
+                if _cap < _hca_cs.shape[0]:
+                    _hca_cs = _hca_cs[:_cap].contiguous()
+                    _hca_re.cos_sin_cache = _hca_cs
+                if globals().get("_ERNIE5_TARGET_HCA_COS_SIN") is None:
+                    globals()["_ERNIE5_TARGET_HCA_COS_SIN"] = _hca_cs
         except Exception:
             pass
 
@@ -1632,6 +1651,8 @@ class Ernie5_5DSAAttention(nn.Module):
                 and torch.equal(_c1[:64], _c2[:64]) and torch.equal(_c1[-64:], _c2[-64:])
             ):
                 _idx_rope.cos_sin_cache = _c1
+            if _c1 is not None and globals().get("_ERNIE5_TARGET_DSA_COS_SIN") is None:
+                globals()["_ERNIE5_TARGET_DSA_COS_SIN"] = _c1
         except Exception:
             pass
         self.mla_attn = Ernie5_5MLAAttention(

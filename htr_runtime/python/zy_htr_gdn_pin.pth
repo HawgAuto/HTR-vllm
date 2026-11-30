@@ -1,1 +1,1 @@
-import htr_gdn_pin; htr_gdn_pin.install()
+import htr_gdn_pin; htr_gdn_pin.install_lazy()

@@ -1,5 +1,12 @@
 # vLLM HTR release history
 
+## v0.2.9 — +2.27 GiB Unified-Memory Reclamation & 3.1x Faster Cold Boot
+
+- **Image:** `ghcr.io/hawgauto/vllm-htr@sha256:6a7b9c8607fa01591b5a90788367f69819aef6783ca1fb3d150d2570b11a80b4` (alias `ghcr.io/hawgauto/vllm-htr:v0.2.9`)
+- **What's new:** Reclaims **`+2.27 GiB` of real host RAM** at `1M` NVFP4 (`0.94 -> 3.21 GiB` post-prefill headroom, `3.4x` more free RAM) and cuts cold boot **`3.1x`** (`270 s -> 88 s`) on 128 GB Strix Halo with zero speed or quality regression. Ships single-process `AsyncInprocClient` by default (`ENV VLLM_ENABLE_V1_MULTIPROCESSING=0`; opt out via `-e VLLM_ENABLE_V1_MULTIPROCESSING=1`), replaces `TokenizerPool`'s `4x` `deepcopy` clones with a single-lock tokenizer, defers `.pth` GDN/MTP hooks lazily (`resource_tracker` `451 -> 9.3 MiB`), unifies ERNIE-5.5 prefill `WorkspaceManager` scratch, right-sizes decode/split-KV scratch, and fixes DSpark-to-DSA RoPE deduplication (`-381 MiB` DRM GTT). All `v0.2.8` ERNIE-5.5 kernels and `v0.2.7` Qwen3.8 stack preserved intact.
+- **Verified live `1M NVFP4` A/B (`ERNIE-5.5` + DSpark-5 + FlashIndexer):** Host `available` `1.65 -> 3.76 GiB` idle / `0.94 -> 3.21 GiB` post-5,818-tok chunked prefill, container CPU `Private_Dirty` `3.85 -> 2.24 GiB` (`-42%`), DRM GTT `-381 MiB`, `43.7 tok/s` greedy & `12.49 s` 5.8K chunked prefill parity, SSE streaming PASS (`TTFT 0.379 s`), `7 s` clean stop, `23/23` CPU unit tests PASS.
+- **Details:** [htr_runtime/releases/v0.2.9/README.md](htr_runtime/releases/v0.2.9/README.md)
+
 ## v0.2.8 — ERNIE-5.5 2.1× Roofline Prefill, FlashIndexer H=8, DSpark Filtering & Built-in Parsers
 
 - **Image:** `ghcr.io/hawgauto/vllm-htr@sha256:356d896546b905ccf89f5611b3376d8cd0a23d82fd0f5e97ecf9aaa5f44e7fbb` (alias `ghcr.io/hawgauto/vllm-htr:v0.2.8`)

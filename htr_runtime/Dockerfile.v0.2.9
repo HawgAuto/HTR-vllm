@@ -1,0 +1,51 @@
+FROM ghcr.io/hawgauto/vllm-htr:v0.2.8
+
+USER root
+COPY src/htr_gdn_pin.py /opt/vllm-htr/python/htr_gdn_pin.py
+COPY src/htr_gdn_pin.py /opt/venv/lib/python3.14/site-packages/htr_gdn_pin.py
+COPY src/htr_mtp_norm_pin.py /opt/vllm-htr/python/htr_mtp_norm_pin.py
+COPY src/htr_mtp_norm_pin.py /opt/venv/lib/python3.14/site-packages/htr_mtp_norm_pin.py
+COPY src/zy_htr_gdn_pin.pth /opt/vllm-htr/python/zy_htr_gdn_pin.pth
+COPY src/zy_htr_gdn_pin.pth /opt/venv/lib/python3.14/site-packages/zy_htr_gdn_pin.pth
+COPY src/htr_mtp_norm_pin.pth /opt/vllm-htr/python/htr_mtp_norm_pin.pth
+COPY src/htr_mtp_norm_pin.pth /opt/venv/lib/python3.14/site-packages/htr_mtp_norm_pin.pth
+
+COPY src/moe_ops.py /opt/vllm-htr/python/vllm_ernie_htr/moe_ops.py
+COPY src/attention.py /opt/vllm-htr/python/vllm_ernie_htr/attention.py
+COPY src/fast_ops.py /opt/vllm-htr/python/vllm_ernie_htr/fast_ops.py
+COPY src/dspark.py /opt/vllm-htr/python/vllm_ernie_htr/dspark.py
+COPY src/model.py /opt/vllm-htr/python/vllm_ernie_htr/model.py
+
+COPY src_r2/triton_amd_driver.py /opt/venv/lib/python3.14/site-packages/triton/backends/amd/driver.py
+COPY src_r2/vllm_tokenizers_hf.py /opt/venv/lib/python3.14/site-packages/vllm/tokenizers/hf.py
+COPY src_r2/vllm_v1_engine_core_client.py /opt/venv/lib/python3.14/site-packages/vllm/v1/engine/core_client.py
+COPY VERSION /opt/vllm-htr/VERSION
+
+RUN rm -rf /opt/vllm-htr/python/__pycache__ /opt/vllm-htr/python/vllm_ernie_htr/__pycache__ && \
+    python3 -m py_compile \
+      /opt/vllm-htr/python/htr_gdn_pin.py \
+      /opt/vllm-htr/python/htr_mtp_norm_pin.py \
+      /opt/vllm-htr/python/vllm_ernie_htr/moe_ops.py \
+      /opt/vllm-htr/python/vllm_ernie_htr/attention.py \
+      /opt/vllm-htr/python/vllm_ernie_htr/fast_ops.py \
+      /opt/vllm-htr/python/vllm_ernie_htr/dspark.py \
+      /opt/vllm-htr/python/vllm_ernie_htr/model.py \
+      /opt/venv/lib/python3.14/site-packages/triton/backends/amd/driver.py \
+      /opt/venv/lib/python3.14/site-packages/vllm/tokenizers/hf.py \
+      /opt/venv/lib/python3.14/site-packages/vllm/v1/engine/core_client.py && \
+    chmod -R a+rX /opt/vllm-htr/python /opt/vllm-htr/VERSION \
+      /opt/venv/lib/python3.14/site-packages/htr_gdn_pin.py \
+      /opt/venv/lib/python3.14/site-packages/htr_mtp_norm_pin.py \
+      /opt/venv/lib/python3.14/site-packages/zy_htr_gdn_pin.pth \
+      /opt/venv/lib/python3.14/site-packages/htr_mtp_norm_pin.pth
+
+COPY refresh_manifests.py /tmp/refresh_manifests.py
+RUN python3 /tmp/refresh_manifests.py && rm -f /tmp/refresh_manifests.py
+
+ENV VLLM_ENABLE_V1_MULTIPROCESSING=0
+USER 1000:1000
+WORKDIR /workspace
+LABEL org.opencontainers.image.version="0.2.9" \
+      org.opencontainers.image.source="https://github.com/HawgAuto/vllm-htr" \
+      org.opencontainers.image.description="vllm-htr v0.2.9 — +2.27 GiB unified-memory reclamation at 1M NVFP4 (default single-process AsyncInprocClient, single-lock tokenizer, lazy .pth pins, unified WorkspaceManager & DSpark-DSA RoPE dedup; Qwen3.8 & ERNIE-5.5 v0.2.8 kernels intact)"
+ENTRYPOINT ["/opt/venv/bin/vllm", "serve"]

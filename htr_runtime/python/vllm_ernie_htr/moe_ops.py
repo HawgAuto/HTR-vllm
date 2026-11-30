@@ -114,12 +114,37 @@ def _cbtab(dev: torch.device) -> torch.Tensor:
     return tab
 
 
-def _decode_scratch(dev: torch.device) -> dict[str, torch.Tensor]:
+def _resolve_decode_caps(req_T: int = 0) -> tuple[int, int]:
+    """Right-size decode scratch for mns=1 DSpark-5 (T<=6 -> 31 MiB vs 111 MiB), growing safely if needed."""
+    env_maxt = os.environ.get("ERNIE_HTR_MOE_MAXT")
+    if env_maxt:
+        maxt = max(int(env_maxt), req_T)
+    else:
+        maxt = MAXT
+        try:
+            from vllm.config import get_current_vllm_config_or_none
+            vc = get_current_vllm_config_or_none()
+            if vc is not None:
+                mns = int(getattr(vc.scheduler_config, "max_num_seqs", 1) or 1)
+                sc = getattr(vc, "speculative_config", None)
+                nspec = int(getattr(sc, "num_speculative_tokens", 0) or 0) if sc is not None else 0
+                inferred = mns * (nspec + 1)
+                if 1 <= inferred < MAXT:
+                    maxt = max(inferred, req_T)
+        except Exception:
+            pass
+    maxt = min(MAXT, max(6, maxt, req_T))
+    maxm = min(MAX_M, maxt)
+    return maxt, maxm
+
+
+def _decode_scratch(dev: torch.device, req_T: int = 0) -> dict[str, torch.Tensor]:
     key = str(dev)
     s = _SCRATCH.get(key)
-    if s is None:
-        a = MAXT * TOPK
-        m = MAX_M
+    need_a = req_T * TOPK
+    if s is None or (req_T > 0 and s["grp_e"].numel() < need_a):
+        maxt, m = _resolve_decode_caps(req_T)
+        a = maxt * TOPK
         ns_gu = (MOE_H // 128 + BPS_GU - 1) // BPS_GU
         ns_dn = (MOE_I // 128 + BPS_DN - 1) // BPS_DN
         ns_gu_k2 = (MOE_H // 128 + BPS_GU_K2 - 1) // BPS_GU_K2
@@ -145,14 +170,52 @@ def _decode_scratch(dev: torch.device) -> dict[str, torch.Tensor]:
     return s
 
 
+def hpf5_workspace_specs(Pcap: int, nv_cap: int) -> list[tuple[tuple[int, ...], torch.dtype]]:
+    return [
+        ((Pcap,), torch.int32),
+        ((Pcap // 16,), torch.int32),
+        ((1,), torch.int32),
+        ((Pcap // 16,), torch.int32),
+        ((Pcap // 16,), torch.int32),
+        ((1,), torch.int32),
+        ((Pcap, MOE_H), torch.float16),
+        ((Pcap, 2 * MOE_I), torch.bfloat16),
+        ((Pcap,), torch.float32),
+        ((nv_cap,), torch.int32),
+        ((1,), torch.int32),
+    ]
+
+
 def _hpf5_scratch(dev: torch.device, Pmax: int, nv: int) -> dict[str, torch.Tensor]:
-    """One shared reusable HPF5 scratch across all layers (~110-330 MiB for T<=2048)."""
+    """Share HPF5 prefill scratch with vLLM WorkspaceManager (eliminates separate 128+128 MiB pools)."""
+    Pcap = ((max(Pmax, 8192) + 15) // 16) * 16
+    nv_cap = max(nv, 8192)
+    try:
+        from vllm.v1.worker.workspace import current_workspace_manager, is_workspace_manager_initialized
+        if is_workspace_manager_initialized() and not torch.cuda.is_current_stream_capturing():
+            wm = current_workspace_manager()
+            specs = hpf5_workspace_specs(Pcap, nv_cap)
+            need_bytes = sum(
+                ((int(torch.Size(sh).numel()) * dt.itemsize + 255) // 256) * 256
+                for sh, dt in specs
+            )
+            cur_ws = wm._current_workspaces[wm._get_workspace_id()]
+            cur_bytes = wm._workspace_size_bytes(cur_ws)
+            if (not wm.is_locked()) or cur_bytes >= need_bytes:
+                bufs = wm.get_simultaneous(*specs)
+                bufs[10].zero_()
+                return dict(
+                    Pmax=Pcap, nv_cap=nv_cap,
+                    sorted_ids=bufs[0], expert_ids=bufs[1], ntpp=bufs[2],
+                    grp_y=bufs[3], grp_nblk=bufs[4], grp_cnt=bufs[5],
+                    A_buf=bufs[6], Y_buf=bufs[7], S_buf=bufs[8],
+                    inv_buf=bufs[9], nsat=bufs[10],
+                )
+    except Exception:
+        pass
     key = str(dev)
     s = _HPF5_SCRATCH.get(key)
     if s is None or s["Pmax"] < Pmax or s["nv_cap"] < nv:
-        Pcap = max(Pmax, 8192)
-        Pcap = ((Pcap + 15) // 16) * 16
-        nv_cap = max(nv, 8192)
         s = _HPF5_SCRATCH[key] = dict(
             Pmax=Pcap,
             nv_cap=nv_cap,
@@ -257,7 +320,7 @@ class Ernie5_5HTRRoutedExperts(nn.Module):
     ) -> torch.Tensor:
         T = x.shape[0]
         E = _ext()
-        s = _decode_scratch(x.device)
+        s = _decode_scratch(x.device, req_T=T)
         M = _bucket(T)
         cb = _cbscale()
         A = T * ids32.shape[1]

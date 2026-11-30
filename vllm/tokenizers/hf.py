@@ -38,22 +38,14 @@ def maybe_make_thread_pool(tokenizer: _T, copies: int = 1):
     ):
         return tokenizer
 
+    import threading as _threading
     og_tokenizer = copy.copy(tokenizer)
-
-    tokenizer_pool: queue.Queue[TokenizersBackend] = queue.Queue()
-    for _ in range(copies):
-        tokenizer_pool.put(copy.deepcopy(og_tokenizer))
+    _tok_lock = _threading.Lock()
 
     @contextlib.contextmanager
     def _borrow_from_pool():
-        try:
-            tok = tokenizer_pool.get_nowait()
-            yield tok
-        except queue.Empty:
-            tok = copy.deepcopy(og_tokenizer)
-            yield tok
-        finally:
-            tokenizer_pool.put(tok)
+        with _tok_lock:
+            yield og_tokenizer
 
     class TokenizerPool(tokenizer.__class__, ThreadSafeHFTokenizerMixin):  # type: ignore
         def apply_chat_template(self, *args, **kwargs):

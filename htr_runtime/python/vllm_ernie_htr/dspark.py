@@ -191,23 +191,32 @@ class Ernie5_5DSparkModel(nn.Module):
         # Share ONE plain RoPE table across all 3 draft layers (saves 0.27 GiB VRAM!)
         if len(self.layers) > 0:
             a0 = self.layers[0].attn
+            _mml = int(getattr(vllm_config.model_config, "max_model_len", target_config.max_position_embeddings) or target_config.max_position_embeddings)
+            _ds_max_pos = min(int(target_config.max_position_embeddings), _mml + 256)
             shared_rope = build_deepseek_v4_rope(
                 config,
                 head_dim=a0.head_dim,
                 rope_head_dim=a0.rope_head_dim,
-                max_position_embeddings=target_config.max_position_embeddings,
+                max_position_embeddings=_ds_max_pos,
                 compress_ratio=1,
             )
             try:
                 from . import attention as _ernie_att
-                _t_cs = getattr(_ernie_att, "_ERNIE5_TARGET_HCA_COS_SIN", None)
                 _d_cs = getattr(shared_rope, "cos_sin_cache", None)
-                if (
-                    _t_cs is not None and _d_cs is not None and _t_cs is not _d_cs
-                    and _t_cs.shape == _d_cs.shape and _t_cs.dtype == _d_cs.dtype and _t_cs.device == _d_cs.device
-                    and torch.equal(_t_cs[:64], _d_cs[:64]) and torch.equal(_t_cs[-64:], _d_cs[-64:])
-                ):
-                    shared_rope.cos_sin_cache = _t_cs
+                if _d_cs is not None and _d_cs.shape[0] > _ds_max_pos:
+                    _d_cs = _d_cs[:_ds_max_pos].contiguous()
+                    shared_rope.cos_sin_cache = _d_cs
+                for _attr in ("_ERNIE5_TARGET_DSA_COS_SIN", "_ERNIE5_TARGET_HCA_COS_SIN"):
+                    _t_cs = getattr(_ernie_att, _attr, None)
+                    if (
+                        _t_cs is not None and _d_cs is not None and _t_cs is not _d_cs
+                        and _t_cs.shape[0] >= _d_cs.shape[0] and _t_cs.shape[1:] == _d_cs.shape[1:]
+                        and _t_cs.dtype == _d_cs.dtype and _t_cs.device == _d_cs.device
+                        and torch.equal(_t_cs[:64], _d_cs[:64])
+                        and torch.equal(_t_cs[_d_cs.shape[0] - 64 : _d_cs.shape[0]], _d_cs[-64:])
+                    ):
+                        shared_rope.cos_sin_cache = _t_cs[:_d_cs.shape[0]]
+                        break
             except Exception:
                 pass
             for layer in self.layers:

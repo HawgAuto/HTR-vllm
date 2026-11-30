@@ -1,1 +1,1 @@
-import htr_mtp_norm_pin; htr_mtp_norm_pin.install()
+import htr_mtp_norm_pin; htr_mtp_norm_pin.install_lazy()

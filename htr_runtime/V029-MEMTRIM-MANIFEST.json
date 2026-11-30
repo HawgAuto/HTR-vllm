@@ -1,0 +1,23 @@
+{
+  "base_image": "ghcr.io/hawgauto/vllm-htr:v0.2.8",
+  "default_env": {
+    "VLLM_ENABLE_V1_MULTIPROCESSING": "0"
+  },
+  "image_digest": "ghcr.io/hawgauto/vllm-htr@sha256:6a7b9c8607fa01591b5a90788367f69819aef6783ca1fb3d150d2570b11a80b4",
+  "image_tag": "ghcr.io/hawgauto/vllm-htr:v0.2.9",
+  "patched_files": {
+    "/opt/venv/lib/python3.14/site-packages/htr_mtp_norm_pin.pth": "b92934452dfbf14284ee22599185e33facf6aca59c40b779573f96e464c0854b",
+    "/opt/venv/lib/python3.14/site-packages/triton/backends/amd/driver.py": "787a017167123b1ff196f46a50f3722596ddad516687476859eacfb270a26aad",
+    "/opt/venv/lib/python3.14/site-packages/vllm/tokenizers/hf.py": "41dccd3a972005a5368505606dc3fe5bd07b22248a7d561f4e1f99c96d8990f2",
+    "/opt/venv/lib/python3.14/site-packages/vllm/v1/engine/core_client.py": "41a63c34f03433728d71f2a5e11d3f205f1d04435b99792311263b83e66e05a0",
+    "/opt/venv/lib/python3.14/site-packages/zy_htr_gdn_pin.pth": "c5bff9b9fccadbf104c483cdf950ef1ac96f12dfc36c334f3e357f6d2c635170",
+    "/opt/vllm-htr/python/htr_gdn_pin.py": "9aaf47d0c94dafc2429ee1be8179670b7ccfc9fbb8574f3764e28396acedcb9d",
+    "/opt/vllm-htr/python/htr_mtp_norm_pin.py": "60126ac37c9073aa16e690a2c07625b5356ade9e0af2a745dda754ef22e17f93",
+    "/opt/vllm-htr/python/vllm_ernie_htr/attention.py": "aa35f11bb8f693904611635ed49ee68a10c350d558a1d229fb599d09b65ef8e4",
+    "/opt/vllm-htr/python/vllm_ernie_htr/dspark.py": "8354d86e5d735040e973519550b5663628d89333a83bb9afa2d424456f4d90f2",
+    "/opt/vllm-htr/python/vllm_ernie_htr/fast_ops.py": "9a08fd5edde2513cd697a78eb2e19d5393fbb1442f2875015369295a969a9be9",
+    "/opt/vllm-htr/python/vllm_ernie_htr/model.py": "be749d2c4d6a81aadcccc7b3c621114e5b7efec92c7b7464b2f09dc09afd824d",
+    "/opt/vllm-htr/python/vllm_ernie_htr/moe_ops.py": "05ce684b3cdd5bf328cc0a772552a8d3a0fc4db78ec096a819c20bff9f31b657"
+  },
+  "version": "0.2.9"
+}

@@ -117,7 +117,7 @@ def get_split_kv_scratch(dev, T: int, H: int = 64, S: int = 8, D: int = 512):
     import torch
     key = f"{dev}_{H}_{S}_{D}"
     buf = _SPLIT_KV_SCRATCH.get(key)
-    cap = max(32, T)
+    cap = max(8, T)
     if buf is None or buf[0].shape[0] < cap:
         if buf is not None:
             _PINNED_SCRATCH.append(buf)

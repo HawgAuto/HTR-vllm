@@ -966,5 +966,24 @@ class Ernie5_5ForCausalLM(nn.Module, SupportsPP, SupportsEagle3):
 
     def process_weights_after_loading(self) -> None:
         fold_vha(self)
+        # Pre-size vLLM WorkspaceManager ONCE before lock_workspace() so HPF5 prefill,
+        # wo_a prefill, and sparse indexer logits all share ONE buffer (~331 MiB vs 587 MiB).
+        try:
+            from vllm.config import get_current_vllm_config_or_none
+            from vllm.v1.worker.workspace import current_workspace_manager, is_workspace_manager_initialized
+            from .moe_ops import hpf5_workspace_specs
+            vc = get_current_vllm_config_or_none()
+            if vc is not None and is_workspace_manager_initialized():
+                wm = current_workspace_manager()
+                if not wm.is_locked():
+                    mbt = int(getattr(vc.scheduler_config, "max_num_batched_tokens", 2048) or 2048)
+                    topk = int(getattr(self.config, "num_experts_per_tok", 10) or 10)
+                    n_exp = int(getattr(self.config, "n_routed_experts", 512) or 512)
+                    nv = mbt * topk
+                    pmax = ((nv + n_exp * 15 + 15) // 16) * 16
+                    pcap = ((max(pmax, 8192) + 15) // 16) * 16
+                    wm.get_simultaneous(*hpf5_workspace_specs(pcap, max(nv, 8192)))
+        except Exception:
+            pass
 
 
