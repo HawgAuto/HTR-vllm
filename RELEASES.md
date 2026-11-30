@@ -1,5 +1,9 @@
 # vLLM HTR release history
 
+## v0.2.12 — Table-free RoPE for ERNIE-5.5
+
+ERNIE-5.5 now computes rotary embeddings on demand in the target and DSpark draft. At 1M context, two small frequency vectors replace about 640 MiB of tables. Model weights and Qwen kernels are unchanged. [v0.2.12 release notes](htr_runtime/releases/v0.2.12/README.md)
+
 ## v0.2.11 — Deep Unified-Memory Lean Pass & 0.50% Idle CPU
 
 - **Image:** `ghcr.io/hawgauto/vllm-htr@sha256:4b4b47ab7fbc9b8210ef6a525805c7e4c3601c88b729d28cb5ea37eb7faf8a7c` (alias `ghcr.io/hawgauto/vllm-htr:v0.2.11`)

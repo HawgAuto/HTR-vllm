@@ -1,14 +1,16 @@
-# vLLM HTR — v0.2.11
+# vLLM HTR — v0.2.12
 
 Unified native HTR serving for **AMD Strix Halo / `gfx1151` (Radeon 8060S, 128 GB unified memory)** — serving **both** [**ERNIE-5.5-Flash-Preview-HTR**](https://huggingface.co/hstolte/ERNIE-5.5-Flash-Preview-HTR) (**280B MoE + DSpark-5**, **686 native Wave32 HIP kernels**, **`2.1×` faster cold prefill at `658–669 tok/s`**, **FlashIndexer `H=8`**, **filtered DSpark drafting**, **built-in `ernie55`/`ernie5` parsers**, **1M Pure FP8 & 2M+ NVFP4 KV pools**) and [**Qwen3.8-Flash-Next-HTR**](https://huggingface.co/hstolte/Qwen3.8-Flash-Next-HTR) (`v0.2.7` stack preserved intact) from a single zero-overlay container image built for models quantized with **[HTR v0.2.0 (Halo Trellis)](https://github.com/HawgAuto/HTR/tree/v0.2.0)**.
 
-[Run v0.2.11](htr_runtime/docs/optimized-serving.md) · [ERNIE-5.5-HTR Model](https://huggingface.co/hstolte/ERNIE-5.5-Flash-Preview-HTR) · [Qwen3.8-HTR Model](https://huggingface.co/hstolte/Qwen3.8-Flash-Next-HTR) · [HTR v0.2.0 Quantizer](https://github.com/HawgAuto/HTR/tree/v0.2.0) · [Release Notes](htr_runtime/releases/v0.2.11/README.md) · [Release History](RELEASES.md)
+ERNIE-5.5 now computes rotary embeddings on demand in the target and DSpark draft. At 1M context, two small frequency vectors replace about 640 MiB of tables. Model weights and Qwen kernels are unchanged.
+
+[v0.2.12 release notes](htr_runtime/releases/v0.2.12/README.md) · [Serving guide](htr_runtime/docs/optimized-serving.md) · [Release history](RELEASES.md)
 
 ```sh
-docker pull ghcr.io/hawgauto/vllm-htr@sha256:4b4b47ab7fbc9b8210ef6a525805c7e4c3601c88b729d28cb5ea37eb7faf8a7c
+docker pull ghcr.io/hawgauto/vllm-htr@sha256:9969a126168d1a01a210b2dce6842184714a21fe161a6383a97fb73897faaaf6
 ```
 
-Version alias: `ghcr.io/hawgauto/vllm-htr:v0.2.11`. Standard `vllm serve` auto-detects Qwen3.8 vs ERNIE-5.5 and enables every native `gfx1151` Wave32 HIP optimization automatically with zero overlays.
+Version alias: `ghcr.io/hawgauto/vllm-htr:v0.2.12`.
 
 ## What's new in v0.2.11
 

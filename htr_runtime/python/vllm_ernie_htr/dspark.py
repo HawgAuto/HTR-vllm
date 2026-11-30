@@ -193,13 +193,28 @@ class Ernie5_5DSparkModel(nn.Module):
             a0 = self.layers[0].attn
             _mml = int(getattr(vllm_config.model_config, "max_model_len", target_config.max_position_embeddings) or target_config.max_position_embeddings)
             _ds_max_pos = min(int(target_config.max_position_embeddings), _mml + 256)
-            shared_rope = build_deepseek_v4_rope(
-                config,
-                head_dim=a0.head_dim,
-                rope_head_dim=a0.rope_head_dim,
-                max_position_embeddings=_ds_max_pos,
-                compress_ratio=1,
-            )
+            from . import attention as _ernie_att_tf
+            if (
+                getattr(_ernie_att_tf, "_USE_TABLE_FREE_ROPE", False)
+                and a0.rope_head_dim == 64
+                and get_fast_ops() is not None
+                and hasattr(get_fast_ops(), "fused_qnorm_rope_kv_insert_tf")
+            ):
+                shared_rope = _ernie_att_tf._build_ernie55_table_free_rope(
+                    config,
+                    head_dim=a0.head_dim,
+                    rope_head_dim=a0.rope_head_dim,
+                    max_position_embeddings=_ds_max_pos,
+                    compress_ratio=1,
+                )
+            else:
+                shared_rope = build_deepseek_v4_rope(
+                    config,
+                    head_dim=a0.head_dim,
+                    rope_head_dim=a0.rope_head_dim,
+                    max_position_embeddings=_ds_max_pos,
+                    compress_ratio=1,
+                )
             try:
                 from . import attention as _ernie_att
                 _d_cs = getattr(shared_rope, "cos_sin_cache", None)

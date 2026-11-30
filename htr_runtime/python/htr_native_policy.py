@@ -48,6 +48,7 @@ def environment_defaults(env=None, *, root=ROOT, base_defaults=None):
                     VLLM_PLUGINS=_plugins)
     if not _is_qwen:
         defaults['HTR_SKIP_QUARK_OVERLAY'] = '1'
+        defaults['VLLM_ROCM_USE_AITER'] = '0'
     for key, value in defaults.items():
         if key.startswith('DIRECT_QSA_UNION_') or key.startswith('DIRECT_QSA_NATIVE_'):
             continue

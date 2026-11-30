@@ -1,0 +1,18 @@
+{
+  "platform": "linux/amd64",
+  "target": "gfx1151",
+  "image": "ghcr.io/hawgauto/vllm-htr@sha256:9969a126168d1a01a210b2dce6842184714a21fe161a6383a97fb73897faaaf6",
+  "installed_inputs_sha256": {
+    "/opt/vllm-htr/native-bin/ernie_hca_attn.so": "71c5cc88363033500918ea9efcdb35683a3d3d04077f1e352219f03d8f0616b1",
+    "/opt/vllm-htr/native-bin/ernie_fast_ops.so": "d3abccb99c9592e125c33625729eaac6740b97a14d0be5e0d48d75aca2778332",
+    "/opt/vllm-htr/native-source/ernie55/ernie_hca_attn.hip": "fa05ff2eaa7654ad7b1aae1de37cfcf0dd73313f84ebe3fa039ae841681ccb2d",
+    "/opt/vllm-htr/native-source/ernie55/ernie_fast_ops.hip": "1efae464c229eaff2999aadf9d90975edd036decff8f2a2a1cc8b34e613499c0",
+    "/opt/vllm-htr/python/vllm_ernie_htr/attention.py": "4ed1ae72691736b7fc8142a75646f290c781d44269c6527cebba26f88fc4f29c",
+    "/opt/vllm-htr/python/vllm_ernie_htr/dspark.py": "e5c00c7ef5a48e3ea4095eab54780202c9476ba598c7d1abf90aa049ce09267e",
+    "/opt/vllm-htr/python/htr/vllm_plugin.py": "c6c1dfa1cb79b294eadd5f606c66ea58f13601745d53d167edcac6fe2a6febeb",
+    "/opt/vllm-htr/python/htr_native_policy.py": "1dd8a26ba6e7cc1945e44a053b417067362a2270dc62f1287727c13afd1536fb",
+    "/opt/venv/lib/python3.14/site-packages/vllm/v1/attention/backends/fa_utils.py": "2bc5cc4d46cb9ec6964370d9f2a580e840a8ca3cd9bb0df626cc14272cd44c6e",
+    "/opt/vllm-htr/VERSION": "b1d246bf58dfe9d621c372fbca4fdda71a56ddd79c641b9e3b7dde08ca4d7512",
+    "/tmp/refresh_manifests.py": "1eb4faa329cc0983071124c1bf2c2eaf7725a0e1d90ac0f6091290130456a10c"
+  }
+}

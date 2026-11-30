@@ -1,4 +1,15 @@
-# HTR v0.2.8 optimized serving
+# vLLM HTR optimized serving — v0.2.12
+
+ERNIE-5.5 now computes rotary embeddings on demand in the target and DSpark draft. At 1M context, two small frequency vectors replace about 640 MiB of tables. Model weights and Qwen kernels are unchanged. [Release notes and build instructions](../releases/v0.2.12/README.md).
+
+```sh
+IMAGE=ghcr.io/hawgauto/vllm-htr@sha256:9969a126168d1a01a210b2dce6842184714a21fe161a6383a97fb73897faaaf6
+docker pull "$IMAGE"
+```
+
+Use this image with the [ERNIE checkpoint’s launch recipe](https://huggingface.co/hstolte/ERNIE-5.5-Flash-Preview-HTR#quick-start). The following sections document earlier profiles.
+
+## v0.2.8 profile
 
 This serving update keeps the model weights, tokenizer, KV formats, and native
 `vllm serve` interface unchanged. All **v0.2.8** optimizations (Qwen3.8 + unified ERNIE-5.5) are enabled by

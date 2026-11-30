@@ -349,6 +349,181 @@ def _resolve_ernie_hca_c128_block_size(vllm_config: VllmConfig) -> int:
     return 256
 
 
+
+_USE_TABLE_FREE_ROPE = _os.environ.get("ERNIE_TABLE_FREE_ROPE", "1") == "1"
+_TF_ROPE_INV_CACHE: dict[tuple, torch.Tensor] = {}
+
+
+def _yarn_find_correction_dim(
+    num_rotations: float, dim: int, base: float, max_position_embeddings: int
+) -> float:
+    import math
+    return (dim * math.log(max_position_embeddings / (num_rotations * 2.0 * math.pi))) / (
+        2.0 * math.log(base)
+    )
+
+
+def _compute_tf_inv_freq_turns_f64(
+    *,
+    rotary_dim: int,
+    base: float,
+    scaling_factor: float = 1.0,
+    orig_max_pos: int = 65536,
+    beta_fast: float = 32.0,
+    beta_slow: float = 1.0,
+    device: torch.device | str | None = None,
+) -> torch.Tensor:
+    """Compute exact inv_freq / (2*pi) in float64 (shape [rotary_dim//2], 256 bytes for dim=64).
+
+    Matches vLLM's RotaryEmbedding (scaling_factor == 1.0) and
+    DeepseekScalingRotaryEmbedding (YaRN, scaling_factor > 1.0) to < 1e-6 even at pos > 1M.
+    """
+    import math
+    dev = torch.device(device) if device is not None else torch.device(
+        "cuda" if torch.cuda.is_available() else "cpu"
+    )
+    key = (
+        int(rotary_dim),
+        float(base),
+        float(scaling_factor),
+        int(orig_max_pos),
+        float(beta_fast),
+        float(beta_slow),
+        str(dev),
+    )
+    cached = _TF_ROPE_INV_CACHE.get(key)
+    if cached is not None:
+        return cached
+    # Compute base powers in float32 first (matching vLLM's exact inv_freq tensor), then promote to float64 turns
+    ar = torch.arange(0, rotary_dim, 2, dtype=torch.float32) / float(rotary_dim)
+    pos_freqs = float(base) ** ar
+    if scaling_factor != 1.0:
+        inv_extrap = 1.0 / pos_freqs
+        inv_interp = 1.0 / (float(scaling_factor) * pos_freqs)
+        low = max(
+            math.floor(_yarn_find_correction_dim(beta_fast, rotary_dim, base, orig_max_pos)),
+            0,
+        )
+        high = min(
+            math.ceil(_yarn_find_correction_dim(beta_slow, rotary_dim, base, orig_max_pos)),
+            rotary_dim - 1,
+        )
+        if low == high:
+            high += 0.001
+        linear_func = (torch.arange(rotary_dim // 2, dtype=torch.float32) - low) / (high - low)
+        ramp = torch.clamp(linear_func, 0.0, 1.0)
+        inv_freq_mask = 1.0 - ramp
+        inv_freq = inv_interp * (1.0 - inv_freq_mask) + inv_extrap * inv_freq_mask
+    else:
+        inv_freq = 1.0 / pos_freqs
+    inv_turns = (inv_freq.to(torch.float64) / (2.0 * math.pi)).contiguous().to(dev)
+    _TF_ROPE_INV_CACHE[key] = inv_turns
+    return inv_turns
+
+
+class _Ernie55TableFreeRoPE(nn.Module):
+    """Zero-table RoPE (256 bytes vs 128-256 MiB) for ERNIE-5.5 on RDNA 3.5 (gfx1151).
+
+    Stores ``cos_sin_cache`` as a ``float64[32]`` tensor of ``inv_freq / (2*pi)``
+    consumed natively by all ``ernie_fast_ops.hip`` & ``ernie_hca_attn.hip`` kernels
+    (CS_MODE=2), and provides an in-place ``forward()`` for DSA / Indexer QK RoPE.
+    """
+
+    def __init__(
+        self,
+        *,
+        head_size: int,
+        rotary_dim: int,
+        max_position_embeddings: int,
+        base: float,
+        is_neox_style: bool,
+        inv_freq_turns: torch.Tensor,
+    ) -> None:
+        super().__init__()
+        self.head_size = head_size
+        self.rotary_dim = rotary_dim
+        self.max_position_embeddings = max_position_embeddings
+        self.base = base
+        self.is_neox_style = is_neox_style
+        self.register_buffer("cos_sin_cache", inv_freq_turns, persistent=False)
+
+    def forward(
+        self,
+        positions: torch.Tensor,
+        query: torch.Tensor,
+        key: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        fops = get_fast_ops()
+        if fops is None or not hasattr(fops, "rope_qk64_tf"):
+            raise RuntimeError("Table-free RoPE requires ernie_fast_ops.rope_qk64_tf")
+        q_in = query
+        k_in = key
+        q_2d = (q_in.dim() == 2)
+        q_view = q_in.unsqueeze(1) if q_2d else q_in
+        q_pe = q_view[..., : self.rotary_dim]
+        k_pe = None
+        if k_in is not None:
+            k_view = k_in.unsqueeze(1) if k_in.dim() == 2 else k_in
+            k_pe = k_view[..., : self.rotary_dim]
+        fops.rope_qk64_tf(positions, q_pe, k_pe, self.cos_sin_cache, bool(self.is_neox_style))
+        return query, key
+
+
+def _build_ernie55_table_free_rope(
+    config,
+    *,
+    head_dim: int,
+    rope_head_dim: int,
+    max_position_embeddings: int,
+    compress_ratio: int,
+):
+    from vllm.models.deepseek_v4.common.rope import build_deepseek_v4_rope as _orig_bdr
+    if rope_head_dim != 64:
+        return _orig_bdr(
+            config,
+            head_dim=head_dim,
+            rope_head_dim=rope_head_dim,
+            max_position_embeddings=max_position_embeddings,
+            compress_ratio=compress_ratio,
+        )
+    rp = getattr(config, "rope_parameters", None) or {}
+    if isinstance(rp.get("main"), dict) and isinstance(rp.get("compress"), dict):
+        rp = dict(rp["compress"] if compress_ratio > 1 else rp["main"])
+    else:
+        rp = dict(rp)
+    base = float(config.compress_rope_theta if compress_ratio > 1 else config.rope_theta)
+    if compress_ratio > 1 and rp.get("rope_type", "default") != "default":
+        factor = float(rp.get("factor", 1.0))
+        orig_max_pos = int(rp.get("original_max_position_embeddings", 65536))
+        beta_fast = float(rp.get("beta_fast", 32.0))
+        beta_slow = float(rp.get("beta_slow", 1.0))
+    else:
+        factor = 1.0
+        orig_max_pos = int(max_position_embeddings)
+        beta_fast = 32.0
+        beta_slow = 1.0
+    inv_turns = _compute_tf_inv_freq_turns_f64(
+        rotary_dim=rope_head_dim,
+        base=base,
+        scaling_factor=factor,
+        orig_max_pos=orig_max_pos,
+        beta_fast=beta_fast,
+        beta_slow=beta_slow,
+    )
+    return _Ernie55TableFreeRoPE(
+        head_size=head_dim,
+        rotary_dim=rope_head_dim,
+        max_position_embeddings=max_position_embeddings,
+        base=base,
+        is_neox_style=False,
+        inv_freq_turns=inv_turns,
+    )
+
+
+def _is_tf_cs(cs: torch.Tensor | None) -> bool:
+    return cs is not None and cs.dtype == torch.float64 and cs.dim() == 1 and cs.shape[0] == 32
+
+
 class Ernie5_5HCASparseMLABackend(DeepseekV4ROCMAiterMLASparseBackend):
     @staticmethod
     def get_supported_kernel_block_sizes() -> list[int | MultipleOf]:
@@ -380,7 +555,16 @@ class Ernie5_5HCAAttention(DeepseekV4ROCMAiterMLAAttention):
         hca_vllm_cfg.cache_config = hca_cc
         # Disable ROCm side streams so we never touch .weight.T on HTR linears
         kwargs["aux_stream_list"] = None
-        super().__init__(hca_vllm_cfg, prefix, **kwargs)
+        if _USE_TABLE_FREE_ROPE and get_fast_ops() is not None and hasattr(get_fast_ops(), "fused_qnorm_rope_kv_insert_tf"):
+            import vllm.models.deepseek_v4.attention as _dsv4_att
+            _orig_bdr = _dsv4_att.build_deepseek_v4_rope
+            _dsv4_att.build_deepseek_v4_rope = _build_ernie55_table_free_rope
+            try:
+                super().__init__(hca_vllm_cfg, prefix, **kwargs)
+            finally:
+                _dsv4_att.build_deepseek_v4_rope = _orig_bdr
+        else:
+            super().__init__(hca_vllm_cfg, prefix, **kwargs)
         self.aux_stream_list = None
         quant_config = vllm_config.quant_config
 
@@ -514,21 +698,29 @@ class Ernie5_5HCAAttention(DeepseekV4ROCMAiterMLAAttention):
                 if ext is not None and getattr(ext, "SUPPORTS_PREFILL_FUSE_QNR", False):
                     from . import patches as _ep
                     swa_kv_cache_2d = swa_kv_cache.view(swa_kv_cache.shape[0], -1)
-                    torch.ops._C.fused_deepseek_v4_qnorm_rope_kv_rope_quant_insert(
-                        q,
-                        kv,
-                        swa_kv_cache_2d,
-                        swa_metadata.slot_mapping,
-                        positions,
-                        self.rotary_emb.cos_sin_cache,
-                        0,
-                        self.eps,
-                        swa_metadata.block_size,
-                        False,
-                        False,
-                        False,
-                        False,
-                    )
+                    _cs = self.rotary_emb.cos_sin_cache
+                    if _is_tf_cs(_cs):
+                        get_fast_ops().fused_qnorm_rope_kv_insert_tf(
+                            q, kv, swa_kv_cache_2d, swa_metadata.slot_mapping,
+                            positions, _cs, 0, float(self.eps), int(swa_metadata.block_size),
+                            False, False,
+                        )
+                    else:
+                        torch.ops._C.fused_deepseek_v4_qnorm_rope_kv_rope_quant_insert(
+                            q,
+                            kv,
+                            swa_kv_cache_2d,
+                            swa_metadata.slot_mapping,
+                            positions,
+                            _cs,
+                            0,
+                            self.eps,
+                            swa_metadata.block_size,
+                            False,
+                            False,
+                            False,
+                            False,
+                        )
                     _ep._HCA_UNNORMED_Q_CTX[0] = (
                         q.data_ptr(),
                         q.stride(0) * q.element_size(),
@@ -536,6 +728,18 @@ class Ernie5_5HCAAttention(DeepseekV4ROCMAiterMLAAttention):
                         float(self.eps),
                     )
                     return q
+        _cs_norm = getattr(getattr(self, "rotary_emb", None), "cos_sin_cache", None)
+        if _is_tf_cs(_cs_norm) and isinstance(attn_metadata, dict):
+            swa_metadata = attn_metadata.get(self.swa_cache_layer.prefix)
+            swa_kv_cache = self.swa_cache_layer.kv_cache
+            if swa_metadata is not None and swa_kv_cache.dtype == torch.uint8:
+                swa_kv_cache_2d = swa_kv_cache.view(swa_kv_cache.shape[0], -1)
+                return get_fast_ops().fused_qnorm_rope_kv_insert_tf(
+                    q, kv, swa_kv_cache_2d, swa_metadata.slot_mapping,
+                    positions, _cs_norm, int(self.padded_heads),
+                    float(self.eps), int(swa_metadata.block_size),
+                    True, True,
+                )
         return super()._fused_qnorm_rope_kv_insert(q, kv, positions, attn_metadata)
 
     def _run_parallel_input_projections(self, hidden_states: torch.Tensor):
@@ -934,15 +1138,38 @@ class Ernie5_5IndexerROCm(nn.Module):
             prefix=f"{prefix}.wk_weights_proj",
         )
         self.k_norm = LayerNorm(self.head_dim, eps=1e-6)
-        self.rotary_emb = get_rope(
-            self.head_dim,
-            max_position=int(getattr(vllm_config.model_config, 'max_model_len', config.max_position_embeddings)) + 256,
-            is_neox_style=True,
-            rope_parameters={
-                **config.mla_rope_parameters,
-                "partial_rotary_factor": self.rope_dim / self.head_dim,
-            },
-        )
+        _idx_max_pos = int(getattr(vllm_config.model_config, 'max_model_len', config.max_position_embeddings)) + 256
+        _idx_rp = config.mla_rope_parameters or {}
+        if (
+            _USE_TABLE_FREE_ROPE
+            and self.rope_dim == 64
+            and _idx_rp.get("rope_type", "default") == "default"
+            and get_fast_ops() is not None
+            and hasattr(get_fast_ops(), "rope_qk64_tf")
+        ):
+            _idx_inv = _compute_tf_inv_freq_turns_f64(
+                rotary_dim=self.rope_dim,
+                base=float(_idx_rp.get("rope_theta", config.rope_theta)),
+                scaling_factor=1.0,
+            )
+            self.rotary_emb = _Ernie55TableFreeRoPE(
+                head_size=self.head_dim,
+                rotary_dim=self.rope_dim,
+                max_position_embeddings=_idx_max_pos,
+                base=float(_idx_rp.get("rope_theta", config.rope_theta)),
+                is_neox_style=True,
+                inv_freq_turns=_idx_inv,
+            )
+        else:
+            self.rotary_emb = get_rope(
+                self.head_dim,
+                max_position=_idx_max_pos,
+                is_neox_style=True,
+                rope_parameters={
+                    **config.mla_rope_parameters,
+                    "partial_rotary_factor": self.rope_dim / self.head_dim,
+                },
+            )
         self.weights_scale = self.head_dim**-0.5 * self.n_head**-0.5
         self.topk_indices_buffer = swa_topk_buffer
         # Indexer K cache: 68 B/tok (MXFP4: 64 packed E2M1 + 4 UE8M0) or 132 B/tok (FP8: 128 + 4 FP32)
@@ -1622,12 +1849,35 @@ class Ernie5_5DSAAttention(nn.Module):
             prefix=f"{prefix}.o_gate",
         )
         self.vha = VHAPostMix(self.num_heads)
-        self.rotary_emb = get_rope(
-            self.qk_rope_head_dim,
-            max_position=int(getattr(vllm_config.model_config, 'max_model_len', config.max_position_embeddings)) + 256,
-            is_neox_style=False,
-            rope_parameters=config.mla_rope_parameters,
-        )
+        _dsa_max_pos = int(getattr(vllm_config.model_config, 'max_model_len', config.max_position_embeddings)) + 256
+        _dsa_rp = config.mla_rope_parameters or {}
+        if (
+            _USE_TABLE_FREE_ROPE
+            and self.qk_rope_head_dim == 64
+            and _dsa_rp.get("rope_type", "default") == "default"
+            and get_fast_ops() is not None
+            and hasattr(get_fast_ops(), "rope_qk64_tf")
+        ):
+            _dsa_inv = _compute_tf_inv_freq_turns_f64(
+                rotary_dim=self.qk_rope_head_dim,
+                base=float(_dsa_rp.get("rope_theta", config.rope_theta)),
+                scaling_factor=1.0,
+            )
+            self.rotary_emb = _Ernie55TableFreeRoPE(
+                head_size=self.qk_rope_head_dim,
+                rotary_dim=self.qk_rope_head_dim,
+                max_position_embeddings=_dsa_max_pos,
+                base=float(_dsa_rp.get("rope_theta", config.rope_theta)),
+                is_neox_style=False,
+                inv_freq_turns=_dsa_inv,
+            )
+        else:
+            self.rotary_emb = get_rope(
+                self.qk_rope_head_dim,
+                max_position=_dsa_max_pos,
+                is_neox_style=False,
+                rope_parameters=config.mla_rope_parameters,
+            )
         self.attn_sink = nn.Parameter(
             torch.empty(self.num_local_heads, dtype=torch.float32), requires_grad=False
         )

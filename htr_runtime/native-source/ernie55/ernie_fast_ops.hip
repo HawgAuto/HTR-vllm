@@ -106,6 +106,19 @@ __device__ __forceinline__ void load_cs4(const void* __restrict__ cs_ptr, int64_
   }
 }
 
+// RDNA 3.5 (gfx1151) table-free RoPE helper: inv_freq_turns[k] = inv_freq[k] / (2*pi) in FP64.
+// Exact fractional turn in [0, 1) (accurate past pos > 10^8) -> single-op hardware v_sin_f32 / v_cos_f32!
+__device__ __forceinline__ void rope_sincos_turns_f64(
+    int64_t pos, double inv_freq_turns, float& c, float& s) {
+  double turns = static_cast<double>(pos) * inv_freq_turns;
+  float frac = static_cast<float>(turns - floor(turns));
+  s = __builtin_amdgcn_sinf(frac);
+  c = __builtin_amdgcn_cosf(frac);
+}
+static inline bool is_tf_inv_freq(const torch::Tensor& cs) {
+  return cs.scalar_type() == torch::kFloat64 && cs.dim() == 1 && cs.size(0) == 32;
+}
+
 // ------------------------------------------------------------------ 1: Fused ERNIE-5.5 Router (E=512, topk=10, 1 Wave32/token)
 template <int TOPK, int RENORM, int HAS_PAD>
 __global__ __launch_bounds__(32) void k_ernie_fused_route_512(
@@ -436,9 +449,18 @@ __global__ __launch_bounds__(256) void k_inv_rope_gptj_inplace_64(
   const int tid = threadIdx.x;
   const int h = blockIdx.x * 8 + (tid >> 5);
   const int k = tid & 31; // 0..31
-  if (tid < 64) {
-    const int64_t pos = pos_ptr[t];
-    s_cs[tid] = load_cs1<CS_IS_BF16>(cs_ptr, pos * cs_s0 + tid);
+  if constexpr (CS_IS_BF16 == 2) {
+    if (tid < 32) {
+      float cv, sv;
+      rope_sincos_turns_f64(pos_ptr[t], reinterpret_cast<const double*>(cs_ptr)[tid], cv, sv);
+      s_cs[tid] = cv;
+      s_cs[32 + tid] = sv;
+    }
+  } else {
+    if (tid < 64) {
+      const int64_t pos = pos_ptr[t];
+      s_cs[tid] = load_cs1<CS_IS_BF16>(cs_ptr, pos * cs_s0 + tid);
+    }
   }
   __syncthreads();
   if (h >= H) return;
@@ -456,14 +478,20 @@ __global__ __launch_bounds__(256) void k_inv_rope_gptj_inplace_64(
 void ernie_inv_rope_gptj_inplace(
     torch::Tensor o, torch::Tensor positions, torch::Tensor cos_sin_cache, int64_t rope_head_dim) {
   TORCH_CHECK(o.is_cuda() && o.dim() == 3 && o.scalar_type() == torch::kBFloat16 && o.stride(2) == 1);
-  TORCH_CHECK(rope_head_dim == 64 && cos_sin_cache.size(-1) == 64);
+  const bool cs_tf = is_tf_inv_freq(cos_sin_cache);
+  TORCH_CHECK(rope_head_dim == 64 && (cs_tf || cos_sin_cache.size(-1) == 64));
   const int T = (int)o.size(0);
   const int H = (int)o.size(1);
   if (T == 0 || H == 0) return;
   auto pos_i64 = positions.scalar_type() == torch::kInt64 ? positions : positions.to(torch::kInt64);
   const int nope_dim = (int)o.size(2) - 64;
   auto st = c10::hip::getCurrentHIPStream().stream();
-  if (cos_sin_cache.scalar_type() == torch::kBFloat16) {
+  if (cs_tf) {
+    hipLaunchKernelGGL((k_inv_rope_gptj_inplace_64<2>), dim3((H + 7) / 8, T), dim3(256), 0, st,
+                       reinterpret_cast<uint16_t*>(o.data_ptr()),
+                       pos_i64.data_ptr<int64_t>(), cos_sin_cache.data_ptr(),
+                       o.stride(0), o.stride(1), 0, H, nope_dim);
+  } else if (cos_sin_cache.scalar_type() == torch::kBFloat16) {
     hipLaunchKernelGGL((k_inv_rope_gptj_inplace_64<1>), dim3((H + 7) / 8, T), dim3(256), 0, st,
                        reinterpret_cast<uint16_t*>(o.data_ptr()),
                        pos_i64.data_ptr<int64_t>(), cos_sin_cache.data_ptr(),
@@ -678,11 +706,18 @@ __global__ __launch_bounds__(128) void k_insert_context_kv_ue8m0_v2(
   } else {
     if (sub == 0) tok_sc[7] = 0u;
     const int64_t pos = pos_ptr[t];
-    const int64_t cs_base = pos * cs_s0;
     const int p0 = 2 * sub;
     const int p1 = 2 * sub + 1;
-    const float c0 = load_cs1<CS_IS_BF16>(cs_ptr, cs_base + p0), s0 = load_cs1<CS_IS_BF16>(cs_ptr, cs_base + 32 + p0);
-    const float c1 = load_cs1<CS_IS_BF16>(cs_ptr, cs_base + p1), s1 = load_cs1<CS_IS_BF16>(cs_ptr, cs_base + 32 + p1);
+    float c0, s0, c1, s1;
+    if constexpr (CS_IS_BF16 == 2) {
+      const double* invf = reinterpret_cast<const double*>(cs_ptr);
+      rope_sincos_turns_f64(pos, invf[p0], c0, s0);
+      rope_sincos_turns_f64(pos, invf[p1], c1, s1);
+    } else {
+      const int64_t cs_base = pos * cs_s0;
+      c0 = load_cs1<CS_IS_BF16>(cs_ptr, cs_base + p0); s0 = load_cs1<CS_IS_BF16>(cs_ptr, cs_base + 32 + p0);
+      c1 = load_cs1<CS_IS_BF16>(cs_ptr, cs_base + p1); s1 = load_cs1<CS_IS_BF16>(cs_ptr, cs_base + 32 + p1);
+    }
     const float r0 = v[0] * c0 - v[1] * s0;
     const float r1 = v[1] * c0 + v[0] * s0;
     const float r2 = v[2] * c1 - v[3] * s1;
@@ -702,44 +737,60 @@ void ernie_insert_context_kv_ue8m0(
   if (T == 0) return;
   TORCH_CHECK(kv.is_cuda() && kv.dim() == 2 && kv.size(1) == 512 && kv.scalar_type() == torch::kBFloat16 && kv.stride(1) == 1);
   TORCH_CHECK(swa_cache.is_cuda() && swa_cache.scalar_type() == torch::kUInt8);
-  const bool cs_bf16 = (cos_sin_cache.scalar_type() == torch::kBFloat16);
-  torch::Tensor cs_use = (cs_bf16 || cos_sin_cache.scalar_type() == torch::kFloat32)
+  const bool cs_tf = is_tf_inv_freq(cos_sin_cache);
+  const bool cs_bf16 = (!cs_tf && cos_sin_cache.scalar_type() == torch::kBFloat16);
+  torch::Tensor cs_use = (cs_tf || cs_bf16 || cos_sin_cache.scalar_type() == torch::kFloat32)
       ? cos_sin_cache : cos_sin_cache.to(torch::kFloat32);
+  const int64_t cs_s0 = cs_tf ? 0 : cs_use.stride(0);
   auto pos_i64 = positions.scalar_type() == torch::kInt64 ? positions : positions.to(torch::kInt64);
   auto slot_i64 = slot_mapping.scalar_type() == torch::kInt64 ? slot_mapping : slot_mapping.to(torch::kInt64);
   auto st = c10::hip::getCurrentHIPStream().stream();
   if (norm_w_opt.has_value()) {
     auto nw = norm_w_opt->scalar_type() == torch::kBFloat16 ? norm_w_opt->contiguous() : norm_w_opt->to(torch::kBFloat16).contiguous();
-    if (cs_bf16) {
+    if (cs_tf) {
+      hipLaunchKernelGGL((k_insert_context_kv_ue8m0_v2<1, 2>), dim3(T), dim3(128), 0, st,
+                         reinterpret_cast<const uint16_t*>(kv.data_ptr()),
+                         reinterpret_cast<const uint16_t*>(nw.data_ptr()), (float)norm_eps,
+                         swa_cache.data_ptr<uint8_t>(), slot_i64.data_ptr<int64_t>(),
+                         pos_i64.data_ptr<int64_t>(), cs_use.data_ptr(),
+                         kv.stride(0), swa_cache.stride(0), cs_s0, (int)block_size);
+    } else if (cs_bf16) {
       hipLaunchKernelGGL((k_insert_context_kv_ue8m0_v2<1, 1>), dim3(T), dim3(128), 0, st,
                          reinterpret_cast<const uint16_t*>(kv.data_ptr()),
                          reinterpret_cast<const uint16_t*>(nw.data_ptr()), (float)norm_eps,
                          swa_cache.data_ptr<uint8_t>(), slot_i64.data_ptr<int64_t>(),
                          pos_i64.data_ptr<int64_t>(), cs_use.data_ptr(),
-                         kv.stride(0), swa_cache.stride(0), cs_use.stride(0), (int)block_size);
+                         kv.stride(0), swa_cache.stride(0), cs_s0, (int)block_size);
     } else {
       hipLaunchKernelGGL((k_insert_context_kv_ue8m0_v2<1, 0>), dim3(T), dim3(128), 0, st,
                          reinterpret_cast<const uint16_t*>(kv.data_ptr()),
                          reinterpret_cast<const uint16_t*>(nw.data_ptr()), (float)norm_eps,
                          swa_cache.data_ptr<uint8_t>(), slot_i64.data_ptr<int64_t>(),
                          pos_i64.data_ptr<int64_t>(), cs_use.data_ptr(),
-                         kv.stride(0), swa_cache.stride(0), cs_use.stride(0), (int)block_size);
+                         kv.stride(0), swa_cache.stride(0), cs_s0, (int)block_size);
     }
   } else {
-    if (cs_bf16) {
+    if (cs_tf) {
+      hipLaunchKernelGGL((k_insert_context_kv_ue8m0_v2<0, 2>), dim3(T), dim3(128), 0, st,
+                         reinterpret_cast<const uint16_t*>(kv.data_ptr()),
+                         nullptr, 0.0f,
+                         swa_cache.data_ptr<uint8_t>(), slot_i64.data_ptr<int64_t>(),
+                         pos_i64.data_ptr<int64_t>(), cs_use.data_ptr(),
+                         kv.stride(0), swa_cache.stride(0), cs_s0, (int)block_size);
+    } else if (cs_bf16) {
       hipLaunchKernelGGL((k_insert_context_kv_ue8m0_v2<0, 1>), dim3(T), dim3(128), 0, st,
                          reinterpret_cast<const uint16_t*>(kv.data_ptr()),
                          nullptr, 0.0f,
                          swa_cache.data_ptr<uint8_t>(), slot_i64.data_ptr<int64_t>(),
                          pos_i64.data_ptr<int64_t>(), cs_use.data_ptr(),
-                         kv.stride(0), swa_cache.stride(0), cs_use.stride(0), (int)block_size);
+                         kv.stride(0), swa_cache.stride(0), cs_s0, (int)block_size);
     } else {
       hipLaunchKernelGGL((k_insert_context_kv_ue8m0_v2<0, 0>), dim3(T), dim3(128), 0, st,
                          reinterpret_cast<const uint16_t*>(kv.data_ptr()),
                          nullptr, 0.0f,
                          swa_cache.data_ptr<uint8_t>(), slot_i64.data_ptr<int64_t>(),
                          pos_i64.data_ptr<int64_t>(), cs_use.data_ptr(),
-                         kv.stride(0), swa_cache.stride(0), cs_use.stride(0), (int)block_size);
+                         kv.stride(0), swa_cache.stride(0), cs_s0, (int)block_size);
     }
   }
 }
@@ -1430,11 +1481,18 @@ __global__ __launch_bounds__(128) void k_compress_norm_rope_store_c128(
     // grp == 7: 64 RoPE dims (sub in 0..15 -> 2 pairs: 2*sub and 2*sub+1)
     if (sub == 0) scale_ptr[7] = 0u;
     const int64_t comp_pos = (position / 128) * 128;
-    const int64_t cs_base = comp_pos * cs_s0;
     const int p0 = 2 * sub;
     const int p1 = 2 * sub + 1;
-    const float c0 = load_cs1<CS_IS_BF16>(cos_sin_ptr, cs_base + p0), s0 = load_cs1<CS_IS_BF16>(cos_sin_ptr, cs_base + 32 + p0);
-    const float c1 = load_cs1<CS_IS_BF16>(cos_sin_ptr, cs_base + p1), s1 = load_cs1<CS_IS_BF16>(cos_sin_ptr, cs_base + 32 + p1);
+    float c0, s0, c1, s1;
+    if constexpr (CS_IS_BF16 == 2) {
+      const double* invf = reinterpret_cast<const double*>(cos_sin_ptr);
+      rope_sincos_turns_f64(comp_pos, invf[p0], c0, s0);
+      rope_sincos_turns_f64(comp_pos, invf[p1], c1, s1);
+    } else {
+      const int64_t cs_base = comp_pos * cs_s0;
+      c0 = load_cs1<CS_IS_BF16>(cos_sin_ptr, cs_base + p0); s0 = load_cs1<CS_IS_BF16>(cos_sin_ptr, cs_base + 32 + p0);
+      c1 = load_cs1<CS_IS_BF16>(cos_sin_ptr, cs_base + p1); s1 = load_cs1<CS_IS_BF16>(cos_sin_ptr, cs_base + 32 + p1);
+    }
     const float ne0 = normed[0] * c0 - normed[1] * s0;
     const float no0 = normed[1] * c0 + normed[0] * s0;
     const float ne1 = normed[2] * c1 - normed[3] * s1;
@@ -1460,9 +1518,11 @@ void ernie_compress_norm_rope_store_c128(
   auto sm_i64 = slot_mapping.scalar_type() == torch::kInt64 ? slot_mapping.contiguous() : slot_mapping.to(torch::kInt64).contiguous();
   auto kvsm_i64 = kv_slot_mapping.scalar_type() == torch::kInt64 ? kv_slot_mapping.contiguous() : kv_slot_mapping.to(torch::kInt64).contiguous();
   auto bt_i32 = block_table.scalar_type() == torch::kInt32 ? block_table : block_table.to(torch::kInt32);
-  const bool cs_bf16 = (cos_sin_cache.scalar_type() == torch::kBFloat16);
-  torch::Tensor cs_use = (cs_bf16 || cos_sin_cache.scalar_type() == torch::kFloat32)
+  const bool cs_tf = is_tf_inv_freq(cos_sin_cache);
+  const bool cs_bf16 = (!cs_tf && cos_sin_cache.scalar_type() == torch::kBFloat16);
+  torch::Tensor cs_use = (cs_tf || cs_bf16 || cos_sin_cache.scalar_type() == torch::kFloat32)
       ? cos_sin_cache : cos_sin_cache.to(torch::kFloat32);
+  const int64_t cs_s0 = cs_tf ? 0 : cs_use.stride(0);
   const float* rw_f = (rms_w.scalar_type() == torch::kFloat32) ? rms_w.data_ptr<float>() : nullptr;
   const uint16_t* rw_b = (rms_w.scalar_type() == torch::kBFloat16) ? reinterpret_cast<const uint16_t*>(rms_w.data_ptr()) : nullptr;
   torch::Tensor rw_f_tmp;
@@ -1471,13 +1531,21 @@ void ernie_compress_norm_rope_store_c128(
     rw_f = rw_f_tmp.data_ptr<float>();
   }
   auto st = c10::hip::getCurrentHIPStream().stream();
-  if (cs_bf16) {
+  if (cs_tf) {
+    hipLaunchKernelGGL(
+        (k_compress_norm_rope_store_c128<2>), dim3((unsigned)num_actual), dim3(128), 0, st,
+        state_cache.data_ptr<float>(), state_cache.stride(0), state_cache.stride(1),
+        req_i32.data_ptr<int32_t>(), pos_i64.data_ptr<int64_t>(), sm_i64.data_ptr<int64_t>(),
+        bt_i32.data_ptr<int32_t>(), bt_i32.stride(0), (int)state_block_size, (int)state_width,
+        rw_f, rw_b, (float)rms_eps, cs_use.data_ptr(), cs_s0,
+        k_cache.data_ptr<uint8_t>(), k_cache.stride(0), kvsm_i64.data_ptr<int64_t>(), (int)kv_block_size);
+  } else if (cs_bf16) {
     hipLaunchKernelGGL(
         (k_compress_norm_rope_store_c128<1>), dim3((unsigned)num_actual), dim3(128), 0, st,
         state_cache.data_ptr<float>(), state_cache.stride(0), state_cache.stride(1),
         req_i32.data_ptr<int32_t>(), pos_i64.data_ptr<int64_t>(), sm_i64.data_ptr<int64_t>(),
         bt_i32.data_ptr<int32_t>(), bt_i32.stride(0), (int)state_block_size, (int)state_width,
-        rw_f, rw_b, (float)rms_eps, cs_use.data_ptr(), cs_use.stride(0),
+        rw_f, rw_b, (float)rms_eps, cs_use.data_ptr(), cs_s0,
         k_cache.data_ptr<uint8_t>(), k_cache.stride(0), kvsm_i64.data_ptr<int64_t>(), (int)kv_block_size);
   } else {
     hipLaunchKernelGGL(
@@ -1485,7 +1553,7 @@ void ernie_compress_norm_rope_store_c128(
         state_cache.data_ptr<float>(), state_cache.stride(0), state_cache.stride(1),
         req_i32.data_ptr<int32_t>(), pos_i64.data_ptr<int64_t>(), sm_i64.data_ptr<int64_t>(),
         bt_i32.data_ptr<int32_t>(), bt_i32.stride(0), (int)state_block_size, (int)state_width,
-        rw_f, rw_b, (float)rms_eps, cs_use.data_ptr(), cs_use.stride(0),
+        rw_f, rw_b, (float)rms_eps, cs_use.data_ptr(), cs_s0,
         k_cache.data_ptr<uint8_t>(), k_cache.stride(0), kvsm_i64.data_ptr<int64_t>(), (int)kv_block_size);
   }
 }
@@ -1840,11 +1908,17 @@ __global__ __launch_bounds__(128) void k_rope_neox64_fwht128_ue8m0_quant_weights
   for (int e = 0; e < 4; ++e) p[e] = shx_f<8>(v[e]);
   if (lane < 16) {
     const int64_t pos = pos_ptr[t];
-    const int64_t cs_base = pos * cs_s0;
     const int base = (lane & 7) * 4;
     float cv[4], sv[4];
-    load_cs4<CS_IS_BF16>(cs_ptr, cs_base + base, cv);
-    load_cs4<CS_IS_BF16>(cs_ptr, cs_base + 32 + base, sv);
+    if constexpr (CS_IS_BF16 == 2) {
+      const double* invf = reinterpret_cast<const double*>(cs_ptr);
+#pragma unroll
+      for (int e = 0; e < 4; ++e) rope_sincos_turns_f64(pos, invf[base + e], cv[e], sv[e]);
+    } else {
+      const int64_t cs_base = pos * cs_s0;
+      load_cs4<CS_IS_BF16>(cs_ptr, cs_base + base, cv);
+      load_cs4<CS_IS_BF16>(cs_ptr, cs_base + 32 + base, sv);
+    }
     const bool second_half = (lane >= 8);
 #pragma unroll
     for (int e = 0; e < 4; ++e) {
@@ -1891,19 +1965,29 @@ std::vector<torch::Tensor> ernie_rope_neox64_fwht128_ue8m0_quant_weights(
   auto w_out = torch::empty({T, 64}, q_bf16.options().dtype(torch::kFloat32));
   if (T == 0) return {q_fp8, w_out};
   auto pos_i64 = positions.scalar_type() == torch::kInt64 ? positions.contiguous() : positions.to(torch::kInt64).contiguous();
-  const bool cs_bf16 = (cos_sin_cache.scalar_type() == torch::kBFloat16);
-  torch::Tensor cs_use = (cs_bf16 || cos_sin_cache.scalar_type() == torch::kFloat32)
+  const bool cs_tf = is_tf_inv_freq(cos_sin_cache);
+  const bool cs_bf16 = (!cs_tf && cos_sin_cache.scalar_type() == torch::kBFloat16);
+  torch::Tensor cs_use = (cs_tf || cs_bf16 || cos_sin_cache.scalar_type() == torch::kFloat32)
       ? cos_sin_cache : cos_sin_cache.to(torch::kFloat32);
+  const int64_t cs_s0 = cs_tf ? 0 : cs_use.stride(0);
   const int total_rows = T * 64;
   auto st = c10::hip::getCurrentHIPStream().stream();
-  if (cs_bf16) {
+  if (cs_tf) {
+    hipLaunchKernelGGL(
+        (k_rope_neox64_fwht128_ue8m0_quant_weights<2>), dim3((total_rows + 3) / 4), dim3(128), 0, st,
+        reinterpret_cast<const uint16_t*>(q_bf16.data_ptr()),
+        reinterpret_cast<const uint16_t*>(weights_bf16.data_ptr()),
+        pos_i64.data_ptr<int64_t>(), cs_use.data_ptr(),
+        reinterpret_cast<uint8_t*>(q_fp8.data_ptr()),
+        w_out.data_ptr<float>(), weights_bf16.stride(0), cs_s0, T, (float)weights_scale);
+  } else if (cs_bf16) {
     hipLaunchKernelGGL(
         (k_rope_neox64_fwht128_ue8m0_quant_weights<1>), dim3((total_rows + 3) / 4), dim3(128), 0, st,
         reinterpret_cast<const uint16_t*>(q_bf16.data_ptr()),
         reinterpret_cast<const uint16_t*>(weights_bf16.data_ptr()),
         pos_i64.data_ptr<int64_t>(), cs_use.data_ptr(),
         reinterpret_cast<uint8_t*>(q_fp8.data_ptr()),
-        w_out.data_ptr<float>(), weights_bf16.stride(0), cs_use.stride(0), T, (float)weights_scale);
+        w_out.data_ptr<float>(), weights_bf16.stride(0), cs_s0, T, (float)weights_scale);
   } else {
     hipLaunchKernelGGL(
         (k_rope_neox64_fwht128_ue8m0_quant_weights<0>), dim3((total_rows + 3) / 4), dim3(128), 0, st,
@@ -1911,7 +1995,7 @@ std::vector<torch::Tensor> ernie_rope_neox64_fwht128_ue8m0_quant_weights(
         reinterpret_cast<const uint16_t*>(weights_bf16.data_ptr()),
         pos_i64.data_ptr<int64_t>(), cs_use.data_ptr(),
         reinterpret_cast<uint8_t*>(q_fp8.data_ptr()),
-        w_out.data_ptr<float>(), weights_bf16.stride(0), cs_use.stride(0), T, (float)weights_scale);
+        w_out.data_ptr<float>(), weights_bf16.stride(0), cs_s0, T, (float)weights_scale);
   }
   return {q_fp8, w_out};
 }
@@ -1975,11 +2059,17 @@ __global__ __launch_bounds__(32) void k_layernorm_rope_neox64_fwht128(
   for (int e = 0; e < 4; ++e) p[e] = shx_f<8>(v[e]);
   if (lane < 16) {
     const int64_t pos = pos_ptr[t];
-    const int64_t cs_base = pos * cs_s0;
     const int base = (lane & 7) * 4;
     float cv[4], sv[4];
-    load_cs4<CS_IS_BF16>(cs_ptr, cs_base + base, cv);
-    load_cs4<CS_IS_BF16>(cs_ptr, cs_base + 32 + base, sv);
+    if constexpr (CS_IS_BF16 == 2) {
+      const double* invf = reinterpret_cast<const double*>(cs_ptr);
+#pragma unroll
+      for (int e = 0; e < 4; ++e) rope_sincos_turns_f64(pos, invf[base + e], cv[e], sv[e]);
+    } else {
+      const int64_t cs_base = pos * cs_s0;
+      load_cs4<CS_IS_BF16>(cs_ptr, cs_base + base, cv);
+      load_cs4<CS_IS_BF16>(cs_ptr, cs_base + 32 + base, sv);
+    }
     const bool second_half = (lane >= 8);
 #pragma unroll
     for (int e = 0; e < 4; ++e) {
@@ -2011,18 +2101,28 @@ torch::Tensor ernie_layernorm_rope_neox64_fwht128(
     bp = reinterpret_cast<const uint16_t*>(b_bf16.data_ptr());
   }
   auto pos_i64 = positions.scalar_type() == torch::kInt64 ? positions.contiguous() : positions.to(torch::kInt64).contiguous();
-  const bool cs_bf16 = (cos_sin_cache.scalar_type() == torch::kBFloat16);
-  torch::Tensor cs_use = (cs_bf16 || cos_sin_cache.scalar_type() == torch::kFloat32)
+  const bool cs_tf = is_tf_inv_freq(cos_sin_cache);
+  const bool cs_bf16 = (!cs_tf && cos_sin_cache.scalar_type() == torch::kBFloat16);
+  torch::Tensor cs_use = (cs_tf || cs_bf16 || cos_sin_cache.scalar_type() == torch::kFloat32)
       ? cos_sin_cache : cos_sin_cache.to(torch::kFloat32);
+  const int64_t cs_s0 = cs_tf ? 0 : cs_use.stride(0);
   auto st = c10::hip::getCurrentHIPStream().stream();
-  if (cs_bf16) {
+  if (cs_tf) {
+    hipLaunchKernelGGL(
+        (k_layernorm_rope_neox64_fwht128<2>), dim3(T), dim3(32), 0, st,
+        reinterpret_cast<const uint16_t*>(k_bf16.data_ptr()),
+        reinterpret_cast<const uint16_t*>(w_bf16.data_ptr()), bp,
+        pos_i64.data_ptr<int64_t>(), cs_use.data_ptr(),
+        reinterpret_cast<uint16_t*>(out.data_ptr()),
+        k_bf16.stride(0), cs_s0, (float)eps);
+  } else if (cs_bf16) {
     hipLaunchKernelGGL(
         (k_layernorm_rope_neox64_fwht128<1>), dim3(T), dim3(32), 0, st,
         reinterpret_cast<const uint16_t*>(k_bf16.data_ptr()),
         reinterpret_cast<const uint16_t*>(w_bf16.data_ptr()), bp,
         pos_i64.data_ptr<int64_t>(), cs_use.data_ptr(),
         reinterpret_cast<uint16_t*>(out.data_ptr()),
-        k_bf16.stride(0), cs_use.stride(0), (float)eps);
+        k_bf16.stride(0), cs_s0, (float)eps);
   } else {
     hipLaunchKernelGGL(
         (k_layernorm_rope_neox64_fwht128<0>), dim3(T), dim3(32), 0, st,
@@ -2030,7 +2130,7 @@ torch::Tensor ernie_layernorm_rope_neox64_fwht128(
         reinterpret_cast<const uint16_t*>(w_bf16.data_ptr()), bp,
         pos_i64.data_ptr<int64_t>(), cs_use.data_ptr(),
         reinterpret_cast<uint16_t*>(out.data_ptr()),
-        k_bf16.stride(0), cs_use.stride(0), (float)eps);
+        k_bf16.stride(0), cs_s0, (float)eps);
   }
   return out;
 }
@@ -4483,6 +4583,288 @@ void ernie_zero_kv_blocks_nt(
       n_blocks, n_segs);
 }
 
+
+// ------------------------------------------------------------------ 31: Table-Free Fused QNorm + GPT-J RoPE + V4 UE8M0 FP8 KV Insert
+// Replaces torch.ops._C.fused_deepseek_v4_qnorm_rope_kv_rope_quant_insert for HCA (37L) & DSpark (3L)
+// with ZERO 256 MiB cos_sin_cache tables (-512 MiB GTT!). Uses inv_freq_turns_f64[32] (256 bytes)
+// + native gfx1151 v_sin_f32 / v_cos_f32! Zero integer divisions (power-of-2 block_shift fast path).
+template <bool APPLY_Q_NORM, bool APPLY_Q_ROPE, bool POW2_BS>
+__global__ __launch_bounds__(128) void k_ernie_qnorm_rope_kv_insert_tf(
+    const uint16_t* __restrict__ q_in,         // [N_full, num_heads_q, 512] bf16 contiguous
+    uint16_t* __restrict__ q_out,              // [N_full, q_head_padded, 512] bf16 (or nullptr when q_head_padded==0)
+    const uint16_t* __restrict__ kv_in,        // [N_full, 512] bf16 contiguous
+    uint8_t* __restrict__ k_cache,             // [num_blocks, cache_s0] uint8
+    const int64_t* __restrict__ slot_mapping,  // [N_insert] int64
+    const int64_t* __restrict__ pos_ptr,       // [N_full] int64
+    const double* __restrict__ invf_ptr,       // [32] float64 (inv_freq / (2*pi))
+    int64_t cache_s0,
+    int num_heads_q,
+    int q_head_padded,
+    int num_tokens_insert,
+    int block_size,
+    int block_shift,
+    int block_mask,
+    float eps) {
+  __shared__ float s_wsum[4];
+  const int slot_idx = blockIdx.x;
+  const int t = blockIdx.y;
+  const int tid = threadIdx.x;
+  const int lane = tid & 31;
+  const int wave = tid >> 5;
+  const int col4 = tid * 4;
+
+  const bool is_kv = (slot_idx == q_head_padded);
+  if (!is_kv) {
+    uint16_t* q_dst = q_out + ((int64_t)t * q_head_padded + slot_idx) * 512 + col4;
+    if (slot_idx >= num_heads_q) {
+      uint2 zero2 = {0u, 0u};
+      *reinterpret_cast<uint2*>(q_dst) = zero2;
+      return;
+    }
+    const uint16_t* q_src = q_in + ((int64_t)t * num_heads_q + slot_idx) * 512 + col4;
+    const uint2 raw = *reinterpret_cast<const uint2*>(q_src);
+    float v0 = __uint_as_float((raw.x & 0xFFFFu) << 16);
+    float v1 = __uint_as_float(raw.x & 0xFFFF0000u);
+    float v2 = __uint_as_float((raw.y & 0xFFFFu) << 16);
+    float v3 = __uint_as_float(raw.y & 0xFFFF0000u);
+
+    if constexpr (APPLY_Q_NORM) {
+      float ss = bf16_dot2(raw.x, raw.x, 0.0f) + bf16_dot2(raw.y, raw.y, 0.0f);
+      ss += shx_f<16>(ss);
+      ss += shx_f<8>(ss);
+      ss += shx_f<4>(ss);
+      ss += shx_f<2>(ss);
+      ss += shx_f<1>(ss);
+      if (lane == 0) s_wsum[wave] = ss;
+      __syncthreads();
+      const float rrms = rsqrtf((s_wsum[0] + s_wsum[1] + s_wsum[2] + s_wsum[3]) * (1.0f / 512.0f) + eps);
+      v0 *= rrms; v1 *= rrms; v2 *= rrms; v3 *= rrms;
+    }
+    if constexpr (APPLY_Q_ROPE) {
+      if (tid >= 112) {
+        const int sub = tid - 112; // 0..15 -> pairs (2*sub, 2*sub+1)
+        const int64_t pos = pos_ptr[t];
+        float c0, s0, c1, s1;
+        rope_sincos_turns_f64(pos, invf_ptr[2 * sub], c0, s0);
+        rope_sincos_turns_f64(pos, invf_ptr[2 * sub + 1], c1, s1);
+        const float r0 = fmaf(v0, c0, -v1 * s0);
+        const float r1 = fmaf(v1, c0,  v0 * s0);
+        const float r2 = fmaf(v2, c1, -v3 * s1);
+        const float r3 = fmaf(v3, c1,  v2 * s1);
+        v0 = r0; v1 = r1; v2 = r2; v3 = r3;
+      }
+    }
+    uint2 out_q;
+    out_q.x = f32_to_bf16x2_rne(v0, v1);
+    out_q.y = f32_to_bf16x2_rne(v2, v3);
+    *reinterpret_cast<uint2*>(q_dst) = out_q;
+    return;
+  }
+
+  // KV branch: GPT-J RoPE on [448:512] + V4 584B/tok UE8M0 FP8 quant insert
+  if (t >= num_tokens_insert) return;
+  const int64_t slot = slot_mapping[t];
+  if (slot < 0) return;
+
+  const uint2 raw = *reinterpret_cast<const uint2*>(kv_in + (int64_t)t * 512 + col4);
+  float v0 = __uint_as_float((raw.x & 0xFFFFu) << 16);
+  float v1 = __uint_as_float(raw.x & 0xFFFF0000u);
+  float v2 = __uint_as_float((raw.y & 0xFFFFu) << 16);
+  float v3 = __uint_as_float(raw.y & 0xFFFF0000u);
+
+  int64_t blk, off;
+  if constexpr (POW2_BS) {
+    blk = slot >> block_shift;
+    off = slot & (int64_t)block_mask;
+  } else {
+    blk = slot / block_size;
+    off = slot - blk * block_size;
+  }
+  uint8_t* blk_ptr = k_cache + blk * cache_s0;
+  uint8_t* tok_data = blk_ptr + off * 576;
+  uint8_t* tok_sc = blk_ptr + (int64_t)block_size * 576 + off * 8;
+
+  const int grp = tid >> 4; // 0..6 = 7x64 NoPE FP8 blocks, 7 = 64 BF16 RoPE dims
+  const int sub = tid & 15;
+  if (grp < 7) {
+    float am = fmaxf(fmaxf(fabsf(v0), fabsf(v1)), fmaxf(fabsf(v2), fabsf(v3)));
+    am = fmaxf(am, shx_f<8>(am));
+    am = fmaxf(am, shx_f<4>(am));
+    am = fmaxf(am, shx_f<2>(am));
+    am = fmaxf(am, shx_f<1>(am));
+    const float bmax = fmaxf(am, 1e-4f);
+    const float exponent = ceilf(log2f(bmax * (1.0f / 448.0f)));
+    const float inv_sc = exp2f(-exponent);
+    uint8_t ob[4];
+    ob[0] = f32_to_fp8_e4m3fn_ocp(v0 * inv_sc);
+    ob[1] = f32_to_fp8_e4m3fn_ocp(v1 * inv_sc);
+    ob[2] = f32_to_fp8_e4m3fn_ocp(v2 * inv_sc);
+    ob[3] = f32_to_fp8_e4m3fn_ocp(v3 * inv_sc);
+    *reinterpret_cast<uint32_t*>(tok_data + col4) = *reinterpret_cast<const uint32_t*>(ob);
+    if (sub == 0) {
+      float enc = exponent + 127.0f;
+      if (enc < 0.0f) enc = 0.0f;
+      if (enc > 255.0f) enc = 255.0f;
+      tok_sc[grp] = (uint8_t)enc;
+    }
+  } else {
+    if (sub == 0) tok_sc[7] = 0u;
+    const int64_t pos = pos_ptr[t];
+    float c0, s0, c1, s1;
+    rope_sincos_turns_f64(pos, invf_ptr[2 * sub], c0, s0);
+    rope_sincos_turns_f64(pos, invf_ptr[2 * sub + 1], c1, s1);
+    const float r0 = fmaf(v0, c0, -v1 * s0);
+    const float r1 = fmaf(v1, c0,  v0 * s0);
+    const float r2 = fmaf(v2, c1, -v3 * s1);
+    const float r3 = fmaf(v3, c1,  v2 * s1);
+    uint2 out_r;
+    out_r.x = f32_to_bf16x2_rne(r0, r1);
+    out_r.y = f32_to_bf16x2_rne(r2, r3);
+    *reinterpret_cast<uint2*>(tok_data + 448 + sub * 8) = out_r;
+  }
+}
+
+torch::Tensor ernie_fused_qnorm_rope_kv_insert_tf(
+    torch::Tensor q_in,
+    torch::Tensor kv_in,
+    torch::Tensor k_cache,
+    torch::Tensor slot_mapping,
+    torch::Tensor position_ids,
+    torch::Tensor inv_freq_turns,
+    int64_t q_head_padded,
+    double eps,
+    int64_t cache_block_size,
+    bool apply_q_norm = true,
+    bool apply_q_rope = true) {
+  TORCH_CHECK(q_in.is_cuda() && q_in.is_contiguous() && q_in.dim() == 3 && q_in.size(2) == 512 && q_in.scalar_type() == torch::kBFloat16);
+  TORCH_CHECK(kv_in.is_cuda() && kv_in.is_contiguous() && kv_in.dim() == 2 && kv_in.size(1) == 512 && kv_in.scalar_type() == torch::kBFloat16);
+  TORCH_CHECK(k_cache.is_cuda() && k_cache.scalar_type() == torch::kUInt8);
+  TORCH_CHECK(is_tf_inv_freq(inv_freq_turns), "inv_freq_turns must be float64 [32]");
+  const int N_full = (int)q_in.size(0);
+  const int N_ins = (int)slot_mapping.size(0);
+  const int H_q = (int)q_in.size(1);
+  const int H_pad = (int)q_head_padded;
+  auto q_out = (H_pad == 0)
+      ? torch::empty({0}, q_in.options())
+      : torch::empty({N_full, H_pad, 512}, q_in.options());
+  if (N_full == 0) return q_out;
+  auto slot_i64 = slot_mapping.scalar_type() == torch::kInt64 ? slot_mapping.contiguous() : slot_mapping.to(torch::kInt64).contiguous();
+  auto pos_i64 = position_ids.scalar_type() == torch::kInt64 ? position_ids.contiguous() : position_ids.to(torch::kInt64).contiguous();
+  const int bs = (int)cache_block_size;
+  const bool pow2_bs = (bs > 0) && ((bs & (bs - 1)) == 0);
+  const int bshift = pow2_bs ? __builtin_ctz(bs) : 0;
+  const int bmask = bs - 1;
+  auto st = c10::hip::getCurrentHIPStream().stream();
+  dim3 grid((unsigned)(H_pad + 1), (unsigned)N_full);
+  dim3 block(128);
+  auto launch = [&](auto an, auto ar, auto p2) {
+    hipLaunchKernelGGL(
+        (k_ernie_qnorm_rope_kv_insert_tf<decltype(an)::value, decltype(ar)::value, decltype(p2)::value>),
+        grid, block, 0, st,
+        reinterpret_cast<const uint16_t*>(q_in.data_ptr()),
+        H_pad == 0 ? nullptr : reinterpret_cast<uint16_t*>(q_out.data_ptr()),
+        reinterpret_cast<const uint16_t*>(kv_in.data_ptr()),
+        k_cache.data_ptr<uint8_t>(),
+        slot_i64.data_ptr<int64_t>(),
+        pos_i64.data_ptr<int64_t>(),
+        inv_freq_turns.data_ptr<double>(),
+        k_cache.stride(0), H_q, H_pad, N_ins, bs, bshift, bmask, (float)eps);
+  };
+  if (pow2_bs) {
+    if (apply_q_norm && apply_q_rope) launch(std::true_type{}, std::true_type{}, std::true_type{});
+    else if (apply_q_norm) launch(std::true_type{}, std::false_type{}, std::true_type{});
+    else if (apply_q_rope) launch(std::false_type{}, std::true_type{}, std::true_type{});
+    else launch(std::false_type{}, std::false_type{}, std::true_type{});
+  } else {
+    if (apply_q_norm && apply_q_rope) launch(std::true_type{}, std::true_type{}, std::false_type{});
+    else if (apply_q_norm) launch(std::true_type{}, std::false_type{}, std::false_type{});
+    else if (apply_q_rope) launch(std::false_type{}, std::true_type{}, std::false_type{});
+    else launch(std::false_type{}, std::false_type{}, std::false_type{});
+  }
+  return q_out;
+}
+
+// ------------------------------------------------------------------ 32: Table-Free In-Place RoPE (64-dim) for Q and K (GPT-J or NeoX)
+// Replaces DSA self.rotary_emb(positions, q[..., 192:], k_pe.unsqueeze(1)) with ZERO 128 MiB table!
+// Handles arbitrary non-contiguous [T, H, 64] slices (stride(2)==1) in-place with 8 heads/WG + LDS cos/sin!
+template <bool IS_NEOX>
+__global__ __launch_bounds__(256) void k_ernie_rope_qk64_tf(
+    uint16_t* __restrict__ q_ptr,         // [T, Hq, 64] bf16 (stride2==1)
+    uint16_t* __restrict__ k_ptr,         // [T, Hk, 64] bf16 (stride2==1) or nullptr
+    const int64_t* __restrict__ pos_ptr,  // [T] int64
+    const double* __restrict__ invf_ptr,  // [32] float64 (inv_freq / (2*pi))
+    int64_t qs0, int64_t qs1,
+    int64_t ks0, int64_t ks1,
+    int Hq, int Hk) {
+  __shared__ float s_cs[64];
+  const int t = blockIdx.y;
+  const int tid = threadIdx.x;
+  const int h = blockIdx.x * 8 + (tid >> 5);
+  const int k = tid & 31;
+  if (tid < 32) {
+    float cv, sv;
+    rope_sincos_turns_f64(pos_ptr[t], invf_ptr[tid], cv, sv);
+    s_cs[tid] = cv;
+    s_cs[32 + tid] = sv;
+  }
+  __syncthreads();
+  const int Htot = Hq + Hk;
+  if (h >= Htot) return;
+  uint16_t* base = (h < Hq)
+      ? (q_ptr + (int64_t)t * qs0 + (int64_t)h * qs1)
+      : (k_ptr + (int64_t)t * ks0 + (int64_t)(h - Hq) * ks1);
+  const float c = s_cs[k];
+  const float s = s_cs[32 + k];
+  if constexpr (IS_NEOX) {
+    const float x0 = __uint_as_float((uint32_t)base[k] << 16);
+    const float x1 = __uint_as_float((uint32_t)base[32 + k] << 16);
+    base[k]      = f32_to_bf16_rne(fmaf(x0, c, -x1 * s));
+    base[32 + k] = f32_to_bf16_rne(fmaf(x1, c,  x0 * s));
+  } else {
+    uint32_t* pair_p = reinterpret_cast<uint32_t*>(base + 2 * k);
+    const uint32_t packed = *pair_p;
+    const float x0 = __uint_as_float((packed & 0xFFFFu) << 16);
+    const float x1 = __uint_as_float(packed & 0xFFFF0000u);
+    *pair_p = f32_to_bf16x2_rne(fmaf(x0, c, -x1 * s), fmaf(x1, c, x0 * s));
+  }
+}
+
+void ernie_rope_qk64_tf(
+    torch::Tensor positions,
+    torch::Tensor q_pe,
+    c10::optional<torch::Tensor> k_pe_opt,
+    torch::Tensor inv_freq_turns,
+    bool is_neox = false) {
+  TORCH_CHECK(q_pe.is_cuda() && q_pe.dim() == 3 && q_pe.size(2) == 64 && q_pe.scalar_type() == torch::kBFloat16 && q_pe.stride(2) == 1);
+  TORCH_CHECK(is_tf_inv_freq(inv_freq_turns), "inv_freq_turns must be float64 [32]");
+  const int T = (int)q_pe.size(0);
+  const int Hq = (int)q_pe.size(1);
+  if (T == 0) return;
+  uint16_t* kp = nullptr;
+  int64_t ks0 = 0, ks1 = 0;
+  int Hk = 0;
+  if (k_pe_opt.has_value()) {
+    const auto& k = *k_pe_opt;
+    TORCH_CHECK(k.is_cuda() && k.dim() == 3 && k.size(0) == T && k.size(2) == 64 && k.scalar_type() == torch::kBFloat16 && k.stride(2) == 1);
+    kp = reinterpret_cast<uint16_t*>(k.data_ptr());
+    ks0 = k.stride(0); ks1 = k.stride(1); Hk = (int)k.size(1);
+  }
+  auto pos_i64 = positions.scalar_type() == torch::kInt64 ? positions.contiguous() : positions.to(torch::kInt64).contiguous();
+  auto st = c10::hip::getCurrentHIPStream().stream();
+  dim3 grid((unsigned)((Hq + Hk + 7) / 8), (unsigned)T);
+  if (is_neox) {
+    hipLaunchKernelGGL((k_ernie_rope_qk64_tf<true>), grid, dim3(256), 0, st,
+        reinterpret_cast<uint16_t*>(q_pe.data_ptr()), kp,
+        pos_i64.data_ptr<int64_t>(), inv_freq_turns.data_ptr<double>(),
+        q_pe.stride(0), q_pe.stride(1), ks0, ks1, Hq, Hk);
+  } else {
+    hipLaunchKernelGGL((k_ernie_rope_qk64_tf<false>), grid, dim3(256), 0, st,
+        reinterpret_cast<uint16_t*>(q_pe.data_ptr()), kp,
+        pos_i64.data_ptr<int64_t>(), inv_freq_turns.data_ptr<double>(),
+        q_pe.stride(0), q_pe.stride(1), ks0, ks1, Hq, Hk);
+  }
+}
+
 PYBIND11_MODULE(ernie_fast_ops, m) {
   m.def("fused_route", &ernie_fused_route);
   m.def("fwht128", &ernie_fwht128);
@@ -4518,5 +4900,13 @@ PYBIND11_MODULE(ernie_fast_ops, m) {
   m.def("indexer_k_quant_and_cache_mxfp4", &ernie_indexer_k_quant_and_cache_mxfp4);
   m.def("cp_gather_indexer_k_mxfp4_to_fp8", &ernie_cp_gather_indexer_k_mxfp4_to_fp8);
   m.def("zero_kv_blocks_nt", &ernie_zero_kv_blocks_nt);
+  m.def("fused_qnorm_rope_kv_insert_tf", &ernie_fused_qnorm_rope_kv_insert_tf,
+        py::arg("q_in"), py::arg("kv_in"), py::arg("k_cache"), py::arg("slot_mapping"),
+        py::arg("position_ids"), py::arg("inv_freq_turns"), py::arg("q_head_padded"),
+        py::arg("eps"), py::arg("cache_block_size"),
+        py::arg("apply_q_norm") = true, py::arg("apply_q_rope") = true);
+  m.def("rope_qk64_tf", &ernie_rope_qk64_tf,
+        py::arg("positions"), py::arg("q_pe"), py::arg("k_pe"),
+        py::arg("inv_freq_turns"), py::arg("is_neox") = false);
 }
 

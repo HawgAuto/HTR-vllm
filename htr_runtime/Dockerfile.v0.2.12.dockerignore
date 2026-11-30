@@ -1,0 +1,11 @@
+**
+!htr_runtime/native-source/ernie55/ernie_fast_ops.hip
+!htr_runtime/native-source/ernie55/ernie_hca_attn.hip
+!htr_runtime/python/vllm_ernie_htr/attention.py
+!htr_runtime/python/vllm_ernie_htr/dspark.py
+!htr_runtime/python/htr_native_policy.py
+!htr_runtime/python/htr/vllm_plugin.py
+!vllm/v1/attention/backends/fa_utils.py
+!htr_runtime/VERSION
+!htr_runtime/releases/v0.2.12/refresh_manifests.py
+!htr_runtime/releases/v0.2.12/compile.sh

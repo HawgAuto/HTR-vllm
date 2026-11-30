@@ -44,6 +44,9 @@ elif current_platform.is_rocm():
 
     compile_flash_attn_varlen_func_from_specs = None  # type: ignore[assignment]
     try:
+        import os as _fa_os
+        if _fa_os.environ.get("VLLM_ROCM_USE_AITER") == "0":
+            raise ImportError("VLLM_ROCM_USE_AITER=0")
         if on_gfx1250():
             from aiter.ops.triton.mha import (  # type: ignore[no-redef]
                 flash_attn_varlen_func,

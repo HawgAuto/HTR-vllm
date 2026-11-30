@@ -403,7 +403,8 @@ def install_hc_overlay():
     GR.__init__ = __init__
 
 
-install_hc_overlay()
+if os.environ.get("HTR_SKIP_QUARK_OVERLAY") != "1":
+    install_hc_overlay()
 
 
 def register():
