@@ -2,7 +2,7 @@
 
 Coordinated release uniting **The Big Three** for 128 GB AMD Strix Halo (`gfx1151`, Radeon 8060S):
 1. **[HTR v0.3.0](https://github.com/HawgAuto/HTR/releases/tag/v0.3.0)** — Open-source trellis quantization & Multi-Scale (`2K/4K/8K`) BF16 Self-Gen calibration toolkit (`MaCa`, `softp_sq_blend`, `CurveTQ`).
-2. **[ERNIE-5.5-Flash-Preview-HTR v3](https://huggingface.co/hstolte/ERNIE-5.5-Flash-Preview-HTR)** — 100% True BF16 quantization (`558.4 GiB -> 101.87 GiB`, zero FP8 double-quantization) with dual 3-layer DSpark drafters (`draft/` K2 `5.14 GiB` + NEW `draft-k3/` All-K3 `7.39 GiB`).
+2. **[ERNIE-5.5-Flash-Preview-HTR v3](https://huggingface.co/hstolte/ERNIE-5.5-Flash-Preview-HTR)** — Flagship `HTR v0.3.0` quantization (`558.4 GiB -> 101.87 GiB`, `-18.2%` expert proxy error vs `v2`) with dual 3-layer DSpark drafters (`draft/` K2 `5.14 GiB` + NEW `draft-k3/` All-K3 `7.39 GiB`).
 3. **`vLLM HTR v0.3.0`** (this release) — Unified zero-overlay ROCm/RDNA 3.5 serving runtime uniting **Qwen3.8 Wave 1–9 kernel engineering** and **ERNIE-5.5 v3 Baidu-default / `draft-k3` serving**.
 
 ## Immutable Container Image
