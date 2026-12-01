@@ -1,16 +1,23 @@
-FROM ghcr.io/hawgauto/vllm-htr:v0.2.11
+FROM ghcr.io/hawgauto/vllm-htr@sha256:4b4b47ab7fbc9b8210ef6a525805c7e4c3601c88b729d28cb5ea37eb7faf8a7c AS kernels
+USER root
+WORKDIR /work
+COPY htr_runtime/native-source/ernie55/ernie_fast_ops.hip htr_runtime/native-source/ernie55/ernie_hca_attn.hip /work/src/
+COPY htr_runtime/releases/v0.2.12/compile.sh /work/compile.sh
+RUN mkdir -p /work/bin && bash /work/compile.sh
+
+FROM ghcr.io/hawgauto/vllm-htr@sha256:4b4b47ab7fbc9b8210ef6a525805c7e4c3601c88b729d28cb5ea37eb7faf8a7c
 
 USER root
-COPY bin/ernie_hca_attn.so /opt/vllm-htr/native-bin/ernie_hca_attn.so
-COPY bin/ernie_fast_ops.so /opt/vllm-htr/native-bin/ernie_fast_ops.so
-COPY src/ernie_hca_attn.hip /opt/vllm-htr/native-source/ernie55/ernie_hca_attn.hip
-COPY src/ernie_fast_ops.hip /opt/vllm-htr/native-source/ernie55/ernie_fast_ops.hip
-COPY py/attention.py /opt/vllm-htr/python/vllm_ernie_htr/attention.py
-COPY py/dspark.py /opt/vllm-htr/python/vllm_ernie_htr/dspark.py
-COPY py/htr_vllm_plugin.py /opt/vllm-htr/python/htr/vllm_plugin.py
-COPY py/htr_native_policy.py /opt/vllm-htr/python/htr_native_policy.py
-COPY py/fa_utils.py /opt/venv/lib/python3.14/site-packages/vllm/v1/attention/backends/fa_utils.py
-COPY VERSION /opt/vllm-htr/VERSION
+COPY --from=kernels /work/bin/ernie_hca_attn.so /opt/vllm-htr/native-bin/ernie_hca_attn.so
+COPY --from=kernels /work/bin/ernie_fast_ops.so /opt/vllm-htr/native-bin/ernie_fast_ops.so
+COPY htr_runtime/native-source/ernie55/ernie_hca_attn.hip /opt/vllm-htr/native-source/ernie55/ernie_hca_attn.hip
+COPY htr_runtime/native-source/ernie55/ernie_fast_ops.hip /opt/vllm-htr/native-source/ernie55/ernie_fast_ops.hip
+COPY htr_runtime/python/vllm_ernie_htr/attention.py /opt/vllm-htr/python/vllm_ernie_htr/attention.py
+COPY htr_runtime/python/vllm_ernie_htr/dspark.py /opt/vllm-htr/python/vllm_ernie_htr/dspark.py
+COPY htr_runtime/python/htr/vllm_plugin.py /opt/vllm-htr/python/htr/vllm_plugin.py
+COPY htr_runtime/python/htr_native_policy.py /opt/vllm-htr/python/htr_native_policy.py
+COPY vllm/v1/attention/backends/fa_utils.py /opt/venv/lib/python3.14/site-packages/vllm/v1/attention/backends/fa_utils.py
+COPY htr_runtime/VERSION /opt/vllm-htr/VERSION
 
 RUN rm -rf /opt/vllm-htr/python/__pycache__ /opt/vllm-htr/python/htr/__pycache__ /opt/vllm-htr/python/vllm_ernie_htr/__pycache__ /opt/venv/lib/python3.14/site-packages/vllm/v1/attention/backends/__pycache__ && \
     python3 -m py_compile \
@@ -21,7 +28,7 @@ RUN rm -rf /opt/vllm-htr/python/__pycache__ /opt/vllm-htr/python/htr/__pycache__
       /opt/venv/lib/python3.14/site-packages/vllm/v1/attention/backends/fa_utils.py && \
     chmod -R a+rX /opt/vllm-htr/python /opt/vllm-htr/native-bin /opt/vllm-htr/native-source /opt/vllm-htr/VERSION
 
-COPY refresh_manifests.py /tmp/refresh_manifests.py
+COPY htr_runtime/releases/v0.2.12/refresh_manifests.py /tmp/refresh_manifests.py
 RUN python3 /tmp/refresh_manifests.py && rm -f /tmp/refresh_manifests.py
 
 USER 1000:1000
