@@ -1,4 +1,4 @@
-# vLLM HTR — v0.2.12
+# vLLM HTR — v0.2.13
 
 Unified native HTR serving for **AMD Strix Halo / `gfx1151` (Radeon 8060S, 128 GB unified memory)** — serving **both** [**ERNIE-5.5-Flash-Preview-HTR**](https://huggingface.co/hstolte/ERNIE-5.5-Flash-Preview-HTR) (**280B MoE + DSpark-5**, **686 native Wave32 HIP kernels**, **`2.1×` faster cold prefill at `658–669 tok/s`**, **FlashIndexer `H=8`**, **filtered DSpark drafting**, **built-in `ernie55`/`ernie5` parsers**, **1M Pure FP8 & 2M+ NVFP4 KV pools**) and [**Qwen3.8-Flash-Next-HTR**](https://huggingface.co/hstolte/Qwen3.8-Flash-Next-HTR) (`v0.2.7` stack preserved intact) from a single zero-overlay container image built for models quantized with **[HTR v0.2.0 (Halo Trellis)](https://github.com/HawgAuto/HTR/tree/v0.2.0)**.
 
@@ -9,12 +9,24 @@ Separately, ERNIE-5.5 computes rotary embeddings on demand in the target and DSp
 [v0.2.12 release notes](htr_runtime/releases/v0.2.12/README.md) · [Serving guide](htr_runtime/docs/optimized-serving.md) · [Release history](RELEASES.md)
 
 ```sh
-docker pull ghcr.io/hawgauto/vllm-htr@sha256:9969a126168d1a01a210b2dce6842184714a21fe161a6383a97fb73897faaaf6
+docker pull ghcr.io/hawgauto/vllm-htr@sha256:88e8b8aa4f61e2c3e9ea317fbb5bbc0b076f5744002817cb645c4bc2aeca984a
 ```
 
-Version alias: `ghcr.io/hawgauto/vllm-htr:v0.2.12`.
+Version alias: `ghcr.io/hawgauto/vllm-htr:v0.2.13`.
 
-## What's new in v0.2.11
+## What's new in v0.2.13
+
+### 1M NVFP4 GTT Cut from `114.68 GiB` (`v0.2.8`) → `111.83 GiB` (`-4.78 GiB` Total Footprint, `6.2×` Post-Prefill Headroom)
+- **DRM GTT at `1M NVFP4` (`4 GiB` KV + DSpark-5 + FlashIndexer):** **`114.68 GiB` (`v0.2.8`) → `111.83 GiB` (`v0.2.13`)** — **`-2.85 GiB` idle GTT** and **`-3.5+ GiB` post-prefill** (`111.839 GiB` after a 5,818-tok chunked prefill, auto-reclaimed!), only **`+1.07 GiB`** above pure `107.01 GiB` weights + `3.75 GiB` KV.
+- **Total container footprint (`DRM + CPU Private_Dirty`):** **`118.70 GiB` → `113.92 GiB`** (**`-4.78 GiB` erased**; CPU `Private_Dirty` halved from `3.85 GiB` → **`1.92 GiB`**).
+- **Host `available` RAM on 128 GB Strix Halo:** **`1.65 → 5.77 GiB` idle (`3.5×`)** and **`0.94 → 5.84 GiB` post-5.8K prefill (`6.2×`)**, with **`0.50%` idle CPU** (down from `~100%`).
+- **How `v0.2.12` + `v0.2.13` erased the last `~2.5 GiB`:** 100% table-free RoPE on ERNIE-5.5 (`640 MiB → 512 bytes` via native `gfx1151` `v_sin_f32`/`v_cos_f32`), right-sized decode-only/on-demand metadata buffers (`-331 MiB`), pre-graph compaction of 53 stranded `20 MiB` weight segments (`~-600 MiB`), idle-only async-drain `empty_cache()` + `malloc_trim(0)` (`-752 MiB` post-prefill GTT), `VLLM_ROCM_USE_AITER=0` & HC overlay gating on ERNIE-5.5, and baked `GLIBC_TUNABLES` (`-198 MiB` CPU). Qwen3.8 `v0.2.7` stack 100% untouched.
+
+Full manifests & notes: [v0.2.13 README](htr_runtime/releases/v0.2.13/README.md) · [V0213-LEAN-MANIFEST.json](htr_runtime/V0213-LEAN-MANIFEST.json) · [GitHub Release `htr-v0.2.13`](https://github.com/HawgAuto/vllm-htr/releases/tag/htr-v0.2.13).
+
+---
+
+## Preserved v0.2.11 baseline
 
 ### Deep Unified-Memory Lean Pass (`+2.57 GiB` Total Headroom vs `v0.2.8`) & `0.50%` Idle CPU
 - **Baked `ENV ROCPROFILER_REGISTER_ENABLED=0`:** Eliminates the ROCm idle profiler polling thread — container idle CPU drops from **`~100%` of 1 core to `0.50%` of 1 core** (override with `-e ROCPROFILER_REGISTER_ENABLED=1` for ROCprofiler tracing).
@@ -117,7 +129,7 @@ Full manifests & notes: [v0.2.7 README](htr_runtime/releases/v0.2.7/README.md) �
 
 Native HTR serving for **AMD Strix Halo / gfx1151** — now with **2× faster long-context prefill**, **zero mid-inference Triton JIT pauses**, and **RDNA 3.5 ISA decode upgrades**. All model weights, tokenizers, configs, and sampling defaults are unchanged — just pull the new image.
 
-[Run v0.2.6](htr_runtime/docs/optimized-serving.md) · [Htr5Core model](https://huggingface.co/hstolte/Qwen3.8-Flash-Next-HTR) · [Exact results and release notes](htr_runtime/releases/v0.2.6/README.md) · [Release history](RELEASES.md)
+[Run v0.2.13](htr_runtime/docs/optimized-serving.md) · [Htr5Core model](https://huggingface.co/hstolte/Qwen3.8-Flash-Next-HTR) · [Exact results and release notes](htr_runtime/releases/v0.2.6/README.md) · [Release history](RELEASES.md)
 
 ```sh
 docker pull ghcr.io/hawgauto/vllm-htr@sha256:dc11916549c534b207bb45048fe2f9b2177117995931f5aff5b384b274ea0fe8

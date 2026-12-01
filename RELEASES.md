@@ -1,5 +1,11 @@
 # vLLM HTR release history
 
+## v0.2.13 — 1M NVFP4 GTT Cut from 114.68 GiB (`v0.2.8`) to 111.83 GiB (`-4.78 GiB` Total Footprint, `6.2×` Headroom)
+
+- **Image:** `ghcr.io/hawgauto/vllm-htr@sha256:88e8b8aa4f61e2c3e9ea317fbb5bbc0b076f5744002817cb645c4bc2aeca984a` (alias `ghcr.io/hawgauto/vllm-htr:v0.2.13`)
+- **What's new (`v0.2.12` + `v0.2.13`):** Cuts ERNIE-5.5 `1M NVFP4` (`4 GiB` KV) DRM GTT from **`114.684 GiB` (`v0.2.8`) to `111.832 GiB` idle / `111.839 GiB` post-5.8K prefill** (**`-2.85 GiB` idle / `-3.5+ GiB` post-prefill**), halves container CPU `Private_Dirty` (`3.85 → 1.92 GiB`, **`-4.78 GiB` total container footprint**), and lifts post-prefill host `available` RAM **`6.2×`** (`0.94 → 5.84 GiB`) with `0.50%` idle CPU. Combines `v0.2.12`'s 100% table-free `gfx1151` RoPE (`-640 MiB` GTT) + zero-`aiter` ERNIE-5.5 startup with `v0.2.13`'s right-sized decode/prefill metadata buffers (`-331 MiB`), stranded `20 MiB` weight-segment compaction (`~-600 MiB`), async-drain idle-only `empty_cache()` + `malloc_trim(0)` (`-752 MiB` post-prefill), and baked `GLIBC_TUNABLES` (`-198 MiB` CPU). Qwen3.8 `v0.2.7` stack 100% untouched (`23/23` unit tests PASS).
+- **Details:** [htr_runtime/releases/v0.2.13/README.md](htr_runtime/releases/v0.2.13/README.md)
+
 ## v0.2.12 — ERNIE-5.5 memory savings: AITER and table-free RoPE
 
 ERNIE no longer loads AITER through the flash-attention import by default and skips the Qwen-only HC overlay. The original investigation estimated 300–400 MiB of host RAM savings from avoiding AITER; it did not measure AITER alone in a matched serving run. AITER remains in the shared image.

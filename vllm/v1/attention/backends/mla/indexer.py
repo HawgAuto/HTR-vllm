@@ -880,7 +880,10 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
         self.pcp_rank = get_pcp_group().rank_in_group if self.use_pcp else 0
         self.cp_kv_cache_interleave_size = parallel_config.cp_kv_cache_interleave_size
         # NOTE(Chen):an estimated max size of flattened_kv. Need to double check.
-        self.max_prefill_buffer_size = get_max_prefill_buffer_size(self.vllm_config)
+        self.max_prefill_buffer_size = min(
+            get_max_prefill_buffer_size(self.vllm_config),
+            self.vllm_config.model_config.max_model_len,
+        )
         self.num_speculative_tokens = (
             self.vllm_config.speculative_config.num_speculative_tokens
             if self.vllm_config.speculative_config
@@ -950,8 +953,12 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
         self.dcp_rank_tensor = torch.tensor(
             self.dcp_rank, dtype=torch.int32, device=self.device
         )
+        _max_dec_rows = min(
+            scheduler_config.max_num_batched_tokens,
+            max(32, scheduler_config.max_num_seqs * max(next_n, 1)),
+        )
         self.expanded_block_table_buffer = torch.zeros(
-            (scheduler_config.max_num_batched_tokens, block_table_width),
+            (_max_dec_rows, block_table_width),
             dtype=torch.int32,
             device=self.device,
         )

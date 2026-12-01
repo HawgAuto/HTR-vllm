@@ -468,7 +468,13 @@ class DeepseekV4ROCMAiterMLASparseMetadataBuilder(DeepseekV4SparseMLAMetadataBui
         self.c128a_decode_topk_ragged_indices_buffer: torch.Tensor | None = None
         self.c128a_decode_topk_ragged_indptr_buffer: torch.Tensor | None = None
         if self.compress_ratio == 128:
-            max_tokens = self.vllm_config.scheduler_config.max_num_batched_tokens
+            _sc = self.vllm_config.scheduler_config
+            _sp = self.vllm_config.speculative_config
+            _ns = int(getattr(_sp, "num_speculative_tokens", 0) or 0) if _sp is not None else 0
+            max_tokens = min(
+                _sc.max_num_batched_tokens,
+                max(32, int(_sc.max_num_seqs) * (1 + _ns)),
+            )
             self.c128a_decode_topk_ragged_indices_buffer = torch.empty(
                 max_tokens * self.c128a_max_compressed,
                 dtype=torch.int32,
@@ -550,7 +556,13 @@ class DeepseekV4ROCMAiterSparseSWAMetadataBuilder(DeepseekSparseSWAMetadataBuild
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
-        max_tokens = self.vllm_config.scheduler_config.max_num_batched_tokens
+        _sc = self.vllm_config.scheduler_config
+        _sp = self.vllm_config.speculative_config
+        _ns = int(getattr(_sp, "num_speculative_tokens", 0) or 0) if _sp is not None else 0
+        max_tokens = min(
+            _sc.max_num_batched_tokens,
+            max(32, int(_sc.max_num_seqs) * (1 + _ns)),
+        )
         # The non-causal (DSpark draft) path widens each token's SWA index list
         # to ``noncausal_index_width`` (>= window_size), so size the persistent
         # ragged buffer to the wider bound to cover both causal and non-causal.

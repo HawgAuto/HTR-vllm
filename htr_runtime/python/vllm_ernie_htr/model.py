@@ -996,6 +996,61 @@ class Ernie5_5ForCausalLM(nn.Module, SupportsPP, SupportsEagle3):
                 _qc = getattr(_hc, "quantization_config", None)
                 if isinstance(_qc, dict) and "modules" in _qc:
                     _qc["modules"] = {}
+            # Compact stranded HIPCachingAllocator 20 MiB segments left by init-time BF16 deletions (e.g. del self.wo_a)
+            if torch.cuda.is_available() and os.environ.get("ERNIE_COMPACT_SEGMENTS", "1") == "1":
+                _gc.collect()
+                torch.cuda.empty_cache()
+                _snap = torch.cuda.memory_snapshot()
+                _stranded_ranges = []
+                for _seg in _snap:
+                    _tot = int(_seg.get("total_size", 0))
+                    _act = int(_seg.get("allocated_size", 0))
+                    if (_tot - _act) >= 8 * 1024 * 1024 and _act <= 10 * 1024 * 1024:
+                        _addr = int(_seg["address"])
+                        _stranded_ranges.append((_addr, _addr + _tot))
+                if _stranded_ranges:
+                    def _in_stranded(ptr: int) -> bool:
+                        for _lo, _hi in _stranded_ranges:
+                            if _lo <= ptr < _hi:
+                                return True
+                        return False
+
+                    _saved = []  # (setter_fn, cpu_tensor, device)
+                    _seen_storage = set()
+                    for _mod in self.modules():
+                        for _pname, _param in list(_mod._parameters.items()):
+                            if _param is not None and _param.is_cuda:
+                                _st = _param.untyped_storage()
+                                _ptr = _st.data_ptr()
+                                if _in_stranded(_ptr) and _ptr not in _seen_storage and _param.is_contiguous():
+                                    _seen_storage.add(_ptr)
+                                    _dev = _param.device
+                                    _cpu = _param.detach().to("cpu", copy=True)
+                                    _param.data = torch.empty(0, dtype=_param.dtype, device="cpu")
+                                    _saved.append((lambda c, d, p=_param: setattr(p, "data", c.to(d)), _cpu, _dev))
+                        for _bname, _buf in list(_mod._buffers.items()):
+                            if _buf is not None and _buf.is_cuda:
+                                _st = _buf.untyped_storage()
+                                _ptr = _st.data_ptr()
+                                if _in_stranded(_ptr) and _ptr not in _seen_storage and _buf.is_contiguous():
+                                    _seen_storage.add(_ptr)
+                                    _dev = _buf.device
+                                    _cpu = _buf.detach().to("cpu", copy=True)
+                                    _mod._buffers[_bname] = torch.empty(0, dtype=_buf.dtype, device="cpu")
+                                    _saved.append((lambda c, d, m=_mod, k=_bname: m._buffers.__setitem__(k, c.to(d)), _cpu, _dev))
+                        # Also check _woa_packed tuple of 4 tensors if present
+                        _wp = getattr(_mod, "_woa_packed", None)
+                        if isinstance(_wp, tuple) and any(isinstance(t, torch.Tensor) and t.is_cuda and _in_stranded(t.untyped_storage().data_ptr()) for t in _wp):
+                            _wp_cpu = [t.detach().to("cpu", copy=True) if isinstance(t, torch.Tensor) and t.is_cuda else t for t in _wp]
+                            _wp_dev = next(t.device for t in _wp if isinstance(t, torch.Tensor) and t.is_cuda)
+                            _mod._woa_packed = None
+                            _saved.append((lambda c, d, m=_mod: setattr(m, "_woa_packed", tuple(x.to(d) if isinstance(x, torch.Tensor) else x for x in c)), _wp_cpu, _wp_dev))
+                    if _saved:
+                        _gc.collect()
+                        torch.cuda.empty_cache()
+                        for _setter, _cpu_obj, _dev in _saved:
+                            _setter(_cpu_obj, _dev)
+                        del _saved
             _gc.collect()
             _ctypes.CDLL("libc.so.6").malloc_trim(0)
             if torch.cuda.is_available():

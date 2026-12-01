@@ -1,0 +1,35 @@
+FROM ghcr.io/hawgauto/vllm-htr:v0.2.12
+
+USER root
+COPY src/indexer.py /opt/venv/lib/python3.14/site-packages/vllm/v1/attention/backends/mla/indexer.py
+COPY src/sparse_mla.py /opt/venv/lib/python3.14/site-packages/vllm/models/deepseek_v4/sparse_mla.py
+COPY src/dsv4_rocm.py /opt/venv/lib/python3.14/site-packages/vllm/models/deepseek_v4/amd/rocm.py
+COPY src/engine_core.py /opt/venv/lib/python3.14/site-packages/vllm/v1/engine/core.py
+COPY src/model.py /opt/vllm-htr/python/vllm_ernie_htr/model.py
+COPY VERSION /opt/vllm-htr/VERSION
+
+RUN rm -rf \
+      /opt/vllm-htr/python/vllm_ernie_htr/__pycache__ \
+      /opt/venv/lib/python3.14/site-packages/vllm/v1/attention/backends/mla/__pycache__ \
+      /opt/venv/lib/python3.14/site-packages/vllm/models/deepseek_v4/__pycache__ \
+      /opt/venv/lib/python3.14/site-packages/vllm/models/deepseek_v4/amd/__pycache__ \
+      /opt/venv/lib/python3.14/site-packages/vllm/v1/engine/__pycache__ && \
+    python3 -m py_compile \
+      /opt/venv/lib/python3.14/site-packages/vllm/v1/attention/backends/mla/indexer.py \
+      /opt/venv/lib/python3.14/site-packages/vllm/models/deepseek_v4/sparse_mla.py \
+      /opt/venv/lib/python3.14/site-packages/vllm/models/deepseek_v4/amd/rocm.py \
+      /opt/venv/lib/python3.14/site-packages/vllm/v1/engine/core.py \
+      /opt/vllm-htr/python/vllm_ernie_htr/model.py && \
+    chmod -R a+rX /opt/vllm-htr/python /opt/vllm-htr/VERSION
+
+COPY refresh_manifests.py /tmp/refresh_manifests.py
+RUN python3 /tmp/refresh_manifests.py && rm -f /tmp/refresh_manifests.py
+
+ENV GLIBC_TUNABLES=glibc.malloc.mmap_threshold=131072:glibc.malloc.trim_threshold=131072:glibc.malloc.arena_max=2
+
+USER 1000:1000
+WORKDIR /workspace
+LABEL org.opencontainers.image.version="0.2.13" \
+      org.opencontainers.image.source="https://github.com/HawgAuto/vllm-htr" \
+      org.opencontainers.image.description="vllm-htr v0.2.13 — Deep Allocator & Buffer Lean Pass: right-sized decode/c128a/block-table buffers (-331 MiB), stranded 20 MiB weight-segment compaction (~-600 MiB), idle-only post-prefill cache trim (-752 MiB), baked GLIBC_TUNABLES (-198 MiB CPU)"
+ENTRYPOINT ["/opt/venv/bin/vllm", "serve"]

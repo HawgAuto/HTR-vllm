@@ -669,6 +669,23 @@ class EngineCore:
             draft_token_ids = self.model_executor.take_draft_token_ids()
             if draft_token_ids is not None:
                 self.scheduler.update_draft_token_ids(draft_token_ids)
+        # Idle-only unified-memory trim: handles both sync step() and async step_with_batch_queue()
+        # where the final request drains on a follow-up step with model_executed=False.
+        if model_executed:
+            self._htr_idle_trim_pending = True
+        if getattr(self, "_htr_idle_trim_pending", False) and not self.scheduler.has_requests():
+            self._htr_idle_trim_pending = False
+            try:
+                import ctypes as _ctypes
+                import os as _os
+                import torch as _torch
+                if _os.environ.get("HTR_IDLE_CACHE_TRIM", "1") == "1" and _torch.cuda.is_available():
+                    _gap = _torch.cuda.memory_reserved() - _torch.cuda.memory_allocated()
+                    if _gap >= 128 * 1024 * 1024:
+                        _torch.cuda.empty_cache()
+                        _ctypes.CDLL("libc.so.6").malloc_trim(0)
+            except Exception:
+                pass
 
     def step_with_batch_queue(
         self,

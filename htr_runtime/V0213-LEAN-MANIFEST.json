@@ -1,0 +1,35 @@
+{
+  "version": "0.2.13",
+  "image": "ghcr.io/hawgauto/vllm-htr@sha256:88e8b8aa4f61e2c3e9ea317fbb5bbc0b076f5744002817cb645c4bc2aeca984a",
+  "tag": "ghcr.io/hawgauto/vllm-htr:v0.2.13",
+  "base": "ghcr.io/hawgauto/vllm-htr@sha256:857e8e0883f5d04d26f83a0171f7a223b58ce36c5f453422695e797f7213d613",
+  "headline": "1M NVFP4 ERNIE-5.5 DRM GTT cut from 114.68 GiB (v0.2.8) to 111.83 GiB (-2.85 GiB idle / -3.5+ GiB post-prefill), total container footprint cut by -4.78 GiB (118.70 -> 113.92 GiB), post-prefill host RAM headroom up 6.2x (0.94 -> 5.84 GiB), idle CPU 0.50%.",
+  "v0212_changes": [
+    "100% Table-Free RoPE on ERNIE-5.5 (-640 MiB DRM GTT: 640 MiB -> 512 bytes) via native gfx1151 v_sin_f32/v_cos_f32 (265 Wave32 kernels, 0 spills, 0 divOps, 0 scrOps).",
+    "Gated install_hc_overlay() and flash_attn->aiter fallback off on ERNIE-5.5 via VLLM_ROCM_USE_AITER=0 (Qwen3.8 untouched)."
+  ],
+  "v0213_changes": [
+    "Right-sized decode-only GPU metadata buffers (indexer expanded_block_table -126 MiB, c128a_global_decode -63 MiB, c128a_decode_ragged -63 MiB, decode_swa_ragged -14.8 MiB) + on-demand c128a_prefill_buffer (-64 MiB idle).",
+    "Pre-graph compaction of stranded 20 MiB HIPCachingAllocator weight segments in Ernie5_5ForCausalLM.process_weights_after_loading() (~-600 MiB GTT).",
+    "Idle-only unified-memory trim hook in EngineCore.post_step() handling both sync step() and async step_with_batch_queue() (-752 MiB post-prefill GTT + -71 MiB CPU auto-reclaimed on idle).",
+    "Baked ENV GLIBC_TUNABLES=glibc.malloc.mmap_threshold=131072:glibc.malloc.trim_threshold=131072:glibc.malloc.arena_max=2 (-198 MiB CPU Private_Dirty)."
+  ],
+  "verified_live_1m_nvfp4_hawg": {
+    "v028_drm_gtt_idle_gib": 114.684,
+    "v0213_drm_gtt_idle_gib": 111.832,
+    "v0213_drm_gtt_post_5818tok_gib": 111.839,
+    "v0213_drm_total_idle_gib": 111.992,
+    "v028_container_cpu_priv_dirty_gib": 3.85,
+    "v0213_container_cpu_priv_dirty_gib": 1.92,
+    "v028_total_container_gib": 118.7,
+    "v0213_total_container_gib": 113.92,
+    "v028_host_avail_idle_gib": 1.65,
+    "v0213_host_avail_idle_gib": 5.77,
+    "v028_host_avail_post_5818tok_gib": 0.94,
+    "v0213_host_avail_post_5818tok_gib": 5.84,
+    "idle_cpu_10s_pct_of_1_core": 0.5,
+    "chunked_5818tok_wall_s": 12.57,
+    "sse_ttft_s": 0.404,
+    "unit_tests_passed": "23/23 GDN/MTP/packaging + verify_installation()"
+  }
+}

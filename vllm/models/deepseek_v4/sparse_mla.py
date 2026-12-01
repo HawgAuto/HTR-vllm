@@ -168,16 +168,25 @@ class DeepseekV4SparseMLAMetadataBuilder(
             # into adjacent rows (present in both decode and prefill branches of
             # _build_c128a_topk_metadata_kernel).
             self.c128a_max_compressed = c128a_max_compressed
+            _sc = vllm_config.scheduler_config
+            _sp = vllm_config.speculative_config
+            _ns = int(getattr(_sp, "num_speculative_tokens", 0) or 0) if _sp is not None else 0
+            _max_dec_toks = min(
+                max_num_batched_tokens,
+                max(32, int(_sc.max_num_seqs) * (1 + _ns)),
+            )
             self.c128a_global_decode_buffer = torch.empty(
-                (max_num_batched_tokens, c128a_max_compressed),
+                (_max_dec_toks, c128a_max_compressed),
                 dtype=torch.int32,
                 device=device,
             )
             self.c128a_decode_lens_buffer = torch.empty(
-                max_num_batched_tokens, dtype=torch.int32, device=device
+                _max_dec_toks, dtype=torch.int32, device=device
             )
+            # Prefill never uses CUDA graphs; keep a tiny 32 KiB placeholder for decode-only steps
+            # and allocate exact (num_prefill_tokens, active_topk_width) on demand during prefill (-64 MiB idle!).
             self.c128a_prefill_buffer = torch.empty(
-                (max_num_batched_tokens, c128a_max_compressed),
+                (1, c128a_max_compressed),
                 dtype=torch.int32,
                 device=device,
             )
@@ -260,6 +269,15 @@ class DeepseekV4SparseMLAMetadataBuilder(
         assert active_topk_width >= cm.max_seq_len // self.compress_ratio
         assert active_topk_width % _C128A_TOPK_ALIGNMENT == 0
         block_size = self.kv_cache_spec.block_size // self.compress_ratio
+        _pref_buf = (
+            torch.empty(
+                (num_prefill_tokens, active_topk_width),
+                dtype=torch.int32,
+                device=cm.positions.device,
+            )
+            if num_prefill_tokens > 0
+            else self.c128a_prefill_buffer
+        )
         global_decode, decode_lens, prefill_local = build_c128a_topk_metadata(
             cm.positions[:num_total],
             self.compress_ratio,
@@ -270,7 +288,7 @@ class DeepseekV4SparseMLAMetadataBuilder(
             cm.slot_mapping,
             self.c128a_global_decode_buffer,
             self.c128a_decode_lens_buffer,
-            self.c128a_prefill_buffer,
+            _pref_buf,
             max_compressed_tokens=active_topk_width,
         )
 
