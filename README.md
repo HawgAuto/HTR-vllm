@@ -1,28 +1,39 @@
-# vLLM HTR — v0.2.13
+# vLLM HTR — v0.3.0
 
-Unified native HTR serving for **AMD Strix Halo / `gfx1151` (Radeon 8060S, 128 GB unified memory)** — serving **both** [**ERNIE-5.5-Flash-Preview-HTR**](https://huggingface.co/hstolte/ERNIE-5.5-Flash-Preview-HTR) (**280B MoE + DSpark-5**, **686 native Wave32 HIP kernels**, **`2.1×` faster cold prefill at `658–669 tok/s`**, **FlashIndexer `H=8`**, **filtered DSpark drafting**, **built-in `ernie55`/`ernie5` parsers**, **1M Pure FP8 & 2M+ NVFP4 KV pools**) and [**Qwen3.8-Flash-Next-HTR**](https://huggingface.co/hstolte/Qwen3.8-Flash-Next-HTR) (`v0.2.7` stack preserved intact) from a single zero-overlay container image built for models quantized with **[HTR v0.2.0 (Halo Trellis)](https://github.com/HawgAuto/HTR/tree/v0.2.0)**.
+Unified native HTR serving for **AMD Strix Halo / `gfx1151` (Radeon 8060S, 128 GB unified memory)** — part of **The Big Three v0.3.0 coordinated release**:
 
-ERNIE no longer loads AITER through the flash-attention import by default and skips the Qwen-only HC overlay. The original investigation estimated 300–400 MiB of host RAM savings from avoiding AITER; it did not measure AITER alone in a matched serving run. AITER remains in the shared image.
+1. **[HTR v0.3.0](https://github.com/HawgAuto/HTR/releases/tag/v0.3.0)** — Open-source trellis quantization & Multi-Scale (`2K/4K/8K`) BF16 Self-Gen calibration toolkit (`MaCa`, `softp_sq_blend`, `CurveTQ`).
+2. **[ERNIE-5.5-Flash-Preview-HTR v3](https://huggingface.co/hstolte/ERNIE-5.5-Flash-Preview-HTR)** — 100% True BF16 quantization (`558.4 GiB -> 101.87 GiB`) + dual DSpark 3-layer drafters (`draft/` K2 + NEW `draft-k3/` All-K3).
+3. **`vLLM HTR v0.3.0`** (this repo) — Zero-overlay ROCm/RDNA 3.5 container serving both **[ERNIE-5.5-Flash-Preview-HTR v3](https://huggingface.co/hstolte/ERNIE-5.5-Flash-Preview-HTR)** and **[Qwen3.8-Flash-Next-HTR](https://huggingface.co/hstolte/Qwen3.8-Flash-Next-HTR)**.
 
-Separately, ERNIE-5.5 computes rotary embeddings on demand in the target and DSpark draft. At 1M context, two small frequency vectors replace about 640 MiB of tables. Model weights and Qwen kernels are unchanged.
-
-[v0.2.12 release notes](htr_runtime/releases/v0.2.12/README.md) · [Serving guide](htr_runtime/docs/optimized-serving.md) · [Release history](RELEASES.md)
+[v0.3.0 release notes](htr_runtime/releases/v0.3.0/README.md) · [Serving guide](htr_runtime/docs/optimized-serving.md) · [Release history](RELEASES.md)
 
 ```sh
-docker pull ghcr.io/hawgauto/vllm-htr@sha256:88e8b8aa4f61e2c3e9ea317fbb5bbc0b076f5744002817cb645c4bc2aeca984a
+docker pull ghcr.io/hawgauto/vllm-htr@sha256:ab797be6cca6d85c6d17064a4b0688895d6934487eff89f7b20b5c5abc410553
 ```
 
-Version alias: `ghcr.io/hawgauto/vllm-htr:v0.2.13`.
+Version aliases: `ghcr.io/hawgauto/vllm-htr:v0.3.0`, `ghcr.io/hawgauto/vllm-htr:latest`.
 
-## What's new in v0.2.13
+## What's new in v0.3.0
 
-### 1M NVFP4 GTT Cut from `114.68 GiB` (`v0.2.8`) → `111.83 GiB` (`-4.78 GiB` Total Footprint, `6.2×` Post-Prefill Headroom)
-- **DRM GTT at `1M NVFP4` (`4 GiB` KV + DSpark-5 + FlashIndexer):** **`114.68 GiB` (`v0.2.8`) → `111.83 GiB` (`v0.2.13`)** — **`-2.85 GiB` idle GTT** and **`-3.5+ GiB` post-prefill** (`111.839 GiB` after a 5,818-tok chunked prefill, auto-reclaimed!), only **`+1.07 GiB`** above pure `107.01 GiB` weights + `3.75 GiB` KV.
-- **Total container footprint (`DRM + CPU Private_Dirty`):** **`118.70 GiB` → `113.92 GiB`** (**`-4.78 GiB` erased**; CPU `Private_Dirty` halved from `3.85 GiB` → **`1.92 GiB`**).
-- **Host `available` RAM on 128 GB Strix Halo:** **`1.65 → 5.77 GiB` idle (`3.5×`)** and **`0.94 → 5.84 GiB` post-5.8K prefill (`6.2×`)**, with **`0.50%` idle CPU** (down from `~100%`).
-- **How `v0.2.12` + `v0.2.13` erased the last `~2.5 GiB`:** 100% table-free RoPE on ERNIE-5.5 (`640 MiB → 512 bytes` via native `gfx1151` `v_sin_f32`/`v_cos_f32`), right-sized decode-only/on-demand metadata buffers (`-331 MiB`), pre-graph compaction of 53 stranded `20 MiB` weight segments (`~-600 MiB`), idle-only async-drain `empty_cache()` + `malloc_trim(0)` (`-752 MiB` post-prefill GTT), `VLLM_ROCM_USE_AITER=0` & HC overlay gating on ERNIE-5.5, and baked `GLIBC_TUNABLES` (`-198 MiB` CPU). Qwen3.8 `v0.2.7` stack 100% untouched.
+### 1. Qwen3.8-Flash-Next-HTR — Wave 1–9 RDNA 3.5 Overhaul (`-2.57 GiB` GTT, `+8–13%` Prefill, `+4–31%` Decode)
+Verified E2E Gate #9 (`1M int8_per_token_head KV + MTP-3 + mbt=4096, AITER=0, 4/4 needles PASS`):
+- **Unified-Memory GTT (idle / post-107K):** `84.98 / 84.98 GiB` -> **`82.72 / 82.41 GiB`** (**`-2.27 / -2.57 GiB`**, `32.9 GiB` host RAM free) via table-free RoPE (`HTR_ROPE_TABLE_FREE=1`), `spad_dn=0` fast arena (`htr_fast_arena_v30`), Direct GDN V-view (`-1.8 GB/chunk` copy), deferred GDN commit, and global `VLLM_ROCM_USE_AITER=0`.
+- **Prefill (`20K` / `52K` / `107K`):** `992–1,062` -> **`1,080–1,121 tok/s`** (**`+8.1%` to `+13.0%`**) via XOR-swizzled `qsa_tau_v5_kv8_i8` (`-60.5 ms/12L`, `1.294x`), 3-bucket persistent `hpf5_v2_moe_prefill` (`-32 to -67 ms/48L`), fused QSA `o_proj` `sigmoid_mul_linear` (`1.52x` @ `T=4096`), and upgraded GDN/QSA/HC AOT Wave32 kernels (`0` spills, `0` scratch, `0` `v_div`).
+- **Decode & Multi-seq (`c=1` / `c=4`):** Greedy `48.69 -> 51.12`, 20K `63.20 -> 66.48`, **52K `50.08 -> 60.37` (`+20.5%`)**, **107K `47.49 -> 62.00 tok/s` (`+30.6%`)**; `c=4x6.2K` wall **`-8.0%`** (`29.32 -> 26.99 s`); pure `c=4` decode **`106.95 sum_dc / 92.62 agg_wall tok/s`**.
 
-Full manifests & notes: [v0.2.13 README](htr_runtime/releases/v0.2.13/README.md) · [V0213-LEAN-MANIFEST.json](htr_runtime/V0213-LEAN-MANIFEST.json) · [GitHub Release `htr-v0.2.13`](https://github.com/HawgAuto/vllm-htr/releases/tag/htr-v0.2.13).
+### 2. ERNIE-5.5-Flash-Preview-HTR v3 — Baidu Published Defaults & All-K3 `draft-k3/`
+- **Preserves `v0.2.13` `1M NVFP4` footprint:** **`111.83 GiB` GTT** (`-4.78 GiB` total footprint vs `v0.2.8`, `5.8 GiB` host RAM free, `0.50%` idle CPU, 100% table-free RoPE, all 8 ERNIE Wave32 `.so` / `686` kernels intact).
+- **Baidu published sampling defaults:** `htr_runtime/serve_ernie55.sh` drops the `v1` `--override-generation-config` loop-prevention profile and runs `ERNIE-5.5 v3` natively on Baidu's `generation_config.json` (`temperature=1.0`, `top_p=0.95`, `do_sample=true`) at `1M NVFP4` by default.
+- **Drop-in All-K3 DSpark drafter (`DRAFT_SUBDIR=draft-k3`):** One env switch selects either `draft/` (`K2`, `5.14 GiB`) or `v3`'s new All-K3 3-layer DSpark drafter (`draft-k3/`, `7.39 GiB`, `+2.25 GiB` fitting cleanly inside the `-4.78 GiB` GTT headroom).
+
+Full details: [v0.3.0 Release Notes](htr_runtime/releases/v0.3.0/README.md) · [GitHub Release `htr-v0.3.0`](https://github.com/HawgAuto/vllm-htr/releases/tag/htr-v0.3.0).
+
+---
+
+## Preserved v0.2.13 baseline
+
+- **1M NVFP4 GTT (`ERNIE-5.5`):** `114.68 GiB` (`v0.2.8`) -> `111.83 GiB` (`-4.78 GiB` total container footprint, `6.2x` post-prefill host RAM headroom, `0.50%` idle CPU, table-free RoPE, right-sized decode/c128a/block-table buffers, weight-segment compaction, idle-only cache trim, baked `GLIBC_TUNABLES`). Full notes: [v0.2.13 README](htr_runtime/releases/v0.2.13/README.md).
 
 ---
 

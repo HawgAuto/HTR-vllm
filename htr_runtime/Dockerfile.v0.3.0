@@ -1,0 +1,52 @@
+FROM ghcr.io/hawgauto/vllm-htr:v0.2.13
+
+USER root
+
+# 1. Baked Gate #9 verified RDNA 3.5 native kernels (.so / .hsaco) + hiphcp.so
+COPY native-bin/ /opt/vllm-htr/native-bin/
+COPY native-bin/hiphcp.so /opt/vllm-htr/python/hiphcp_build/hiphcp.so
+
+# 2. Baked Qwen3.8 Wave 1-9 + shared runtime Python updates
+COPY vllm_py/vllm/ /opt/venv/lib/python3.14/site-packages/vllm/
+COPY htr_py/ /opt/vllm-htr/python/
+# Keep site-packages htr_native_policy.py in lockstep with /opt/vllm-htr/python/htr_native_policy.py
+COPY htr_py/htr_native_policy.py /opt/venv/lib/python3.14/site-packages/htr_native_policy.py
+COPY htr_py/direct_mamba_ckpt_v1.py /opt/venv/lib/python3.14/site-packages/direct_mamba_ckpt_v1.py
+COPY htr_py/direct_moe_reduction.py /opt/venv/lib/python3.14/site-packages/direct_moe_reduction.py
+
+# 3. Runtime env defaults (VLLM_ROCM_USE_AITER=0, Wave 1-9 flags) & VERSION 0.3.0
+COPY runtime-env.json /opt/vllm-htr/runtime-env.json
+COPY VERSION /opt/vllm-htr/VERSION
+
+# 4. Clean bytecode, compile-check all updated Python modules, refresh SHA manifests
+RUN find /opt/vllm-htr/python /opt/venv/lib/python3.14/site-packages/vllm -name "__pycache__" -type d -exec rm -rf {} + 2>/dev/null || true && \
+    python3 -m compileall -q -f /opt/vllm-htr/python /opt/venv/lib/python3.14/site-packages/htr_native_policy.py && \
+    python3 -m py_compile \
+      /opt/venv/lib/python3.14/site-packages/vllm/model_executor/kernels/mhc/__init__.py \
+      /opt/venv/lib/python3.14/site-packages/vllm/model_executor/layers/mamba/gdn/qwen_gdn_linear_attn.py \
+      /opt/venv/lib/python3.14/site-packages/vllm/model_executor/layers/rotary_embedding/common.py \
+      /opt/venv/lib/python3.14/site-packages/vllm/model_executor/layers/rotary_embedding/mrope.py \
+      /opt/venv/lib/python3.14/site-packages/vllm/model_executor/model_loader/weight_utils.py \
+      /opt/venv/lib/python3.14/site-packages/vllm/models/qwen4_exp/amd/indexer_qsa.py \
+      /opt/venv/lib/python3.14/site-packages/vllm/models/qwen4_exp/amd/low_latency_gemm.py \
+      /opt/venv/lib/python3.14/site-packages/vllm/models/qwen4_exp/amd/model.py \
+      /opt/venv/lib/python3.14/site-packages/vllm/models/qwen4_exp/amd/ops/qsa.py \
+      /opt/venv/lib/python3.14/site-packages/vllm/models/qwen4_exp/amd/ops/qsa_main_prepare.py \
+      /opt/venv/lib/python3.14/site-packages/vllm/models/qwen4_exp/amd/ops/qsa_pre_indexer.py \
+      /opt/venv/lib/python3.14/site-packages/vllm/models/qwen4_exp/amd/qsa.py \
+      /opt/venv/lib/python3.14/site-packages/vllm/platforms/rocm.py \
+      /opt/venv/lib/python3.14/site-packages/vllm/third_party/flash_linear_attention/ops/chunk.py \
+      /opt/venv/lib/python3.14/site-packages/vllm/v1/engine/core.py && \
+    chmod -R a+rX /opt/vllm-htr /opt/venv/lib/python3.14/site-packages/htr_native_policy.py
+
+COPY refresh_manifests.py /tmp/refresh_manifests.py
+RUN python3 /tmp/refresh_manifests.py && rm -f /tmp/refresh_manifests.py
+
+ENV VLLM_ROCM_USE_AITER=0
+
+USER 1000:1000
+WORKDIR /workspace
+LABEL org.opencontainers.image.version="0.3.0" \
+      org.opencontainers.image.source="https://github.com/HawgAuto/vllm-htr" \
+      org.opencontainers.image.description="vllm-htr v0.3.0 — The Big Three Release: Qwen3.8 Wave 1-9 RDNA 3.5 kernels (-2.57 GiB GTT, +8-13% prefill, +4-31% decode) + ERNIE-5.5 v3 (1M NVFP4, 111.83 GiB GTT, All-K3 draft-k3 & Baidu published sampling defaults)"
+ENTRYPOINT ["/opt/venv/bin/vllm", "serve"]
