@@ -12,6 +12,7 @@ from vllm.utils.torch_utils import direct_register_custom_op
 _BF16_GEMV_EXT = None
 _BF16_GEMV_OP_REGISTERED = False
 _HTR_BF16_GEMV_MAX_M = int(os.environ.get("HTR_BF16_GEMV_MAX_M", "16"))
+_HTR_BF16_GEMV_GATE_MAX_M = int(os.environ.get("HTR_BF16_GEMV_GATE_MAX_M", "8192"))
 _HTR_BF16_GEMV_N16_MAX_M = int(os.environ.get("HTR_BF16_GEMV_N16_MAX_M", "4"))
 _HTR_BF16_GEMV_MAX_N = int(os.environ.get("HTR_BF16_GEMV_MAX_N", "128"))
 
@@ -77,7 +78,7 @@ def _ensure_bf16_gemv_op() -> None:
         x2 = x.reshape(-1, x.shape[-1])
         if (x2.is_cuda and weight.is_cuda and x2.dtype == torch.bfloat16 and weight.dtype == torch.bfloat16
                 and weight.ndim == 2 and weight.shape[0] == 1 and (weight.shape[1] & 7) == 0
-                and 1 <= x2.shape[0] <= _HTR_BF16_GEMV_MAX_M):
+                and 1 <= x2.shape[0] <= _HTR_BF16_GEMV_GATE_MAX_M):
             return _bf16_gemv_ext().bf16_gemv_gate_sigmoid(x2.contiguous(), weight.contiguous()).reshape(*x.shape[:-1], 1)
         return torch.sigmoid(torch.nn.functional.linear(x, weight))
 
@@ -91,7 +92,7 @@ def _ensure_bf16_gemv_op() -> None:
                 and x2.dtype == torch.bfloat16 and weight.dtype == torch.bfloat16 and o2.dtype == torch.bfloat16
                 and weight.ndim == 2 and weight.shape[0] == 1 and (weight.shape[1] & 7) == 0
                 and (o2.shape[1] & 1) == 0 and o2.is_contiguous()
-                and 1 <= x2.shape[0] <= _HTR_BF16_GEMV_MAX_M):
+                and 1 <= x2.shape[0] <= _HTR_BF16_GEMV_GATE_MAX_M):
             _bf16_gemv_ext().bf16_gemv_gate_scale_inplace(x2.contiguous(), weight.contiguous(), o2)
             return
         g = torch.sigmoid(torch.nn.functional.linear(x, weight))

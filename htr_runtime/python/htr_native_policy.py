@@ -40,15 +40,16 @@ def environment_defaults(env=None, *, root=ROOT, base_defaults=None):
     defaults['HTR_MOE_LOAD_WORKERS'] = '4'
     _is_qwen = _is_qwen_htr_model()
     _plugins = (
-        'htr,htr_moe,gp8hc,q38spec,htr_autotune_pin,htr_q38f,ernie_htr'
+        'htr,htr_moe,gp8hc,q38spec,htr_autotune_pin,htr_q38f'
         if _is_qwen
         else 'htr,ernie_htr'
     )
     defaults.update(DIRECT_W8A16='0', VLLM_ALLOW_LONG_MAX_MODEL_LEN='0',
                     VLLM_PLUGINS=_plugins)
+    defaults['VLLM_ROCM_USE_AITER'] = '0'
+    defaults.setdefault('PYTORCH_HIP_ALLOC_CONF', 'garbage_collection_threshold:0.6')
     if not _is_qwen:
         defaults['HTR_SKIP_QUARK_OVERLAY'] = '1'
-        defaults['VLLM_ROCM_USE_AITER'] = '0'
     for key, value in defaults.items():
         if key.startswith('DIRECT_QSA_UNION_') or key.startswith('DIRECT_QSA_NATIVE_'):
             continue

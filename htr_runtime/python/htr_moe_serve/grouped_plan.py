@@ -76,8 +76,9 @@ def apply(R, ar, x, w, plan):
     sp = R.spadk(ar); kf = ar['_kf']
     E.moe_gemv(0, kf, 4, ar['qw'], ar['qoff'], ar['kexp'], ar['scales'], ar['su'], ar['sv'], ge, gr, gn, x,
                s['part'], s['cnt_gu'], s['gu'], R.BPS_GU, R.cbscale(), *sp, R.FENCE_RA)
+    sp_dn = R.spadk_dn(ar)
     return E.moe_gemv_dn_fused(kf, 4, ar['qw'], ar['qoff'], ar['kexp'], ar['scales'], ar['su'], ar['sv'], ge, gr, gn,
-                               s['gu'], s['part'], s['cnt_dn'], s['dn'], R.BPS_DN, R.cbscale(), *sp, R.FENCE_RA, slot, w, ng,
+                               s['gu'], s['part'], s['cnt_dn'], s['dn'], R.BPS_DN, R.cbscale(), *sp_dn, R.FENCE_RA, slot, w, ng,
                                s['cnt_c2'])
 
 

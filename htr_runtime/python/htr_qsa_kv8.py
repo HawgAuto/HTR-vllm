@@ -61,12 +61,17 @@ def admitted(q,k,v,idx,bt,t2r,out):
     if device not in _ARCH:_ARCH[device]=torch.cuda.get_device_properties(device).gcnArchName.split(':')[0]
     return _ARCH[device]=='gfx1151'
 
-def _launch(q,k,v,idx,bt,t2r,out):
+def _launch(q,k,v,idx,bt,t2r,out,gate=None):
     hm,module=_module(); I64,I32=ctypes.c_int64,ctypes.c_int32
-    module.launch(TAU_FN,(q.shape[0],2,1) if (TAU_V5_I8 or TAU_V4) else ((q.shape[0]+3)//4,2,1),(128,1,1) if (TAU_V5_I8 or TAU_V4) else (384,1,1),
-        [hm.ptr(q),hm.ptr(k),hm.ptr(v),hm.ptr(idx),hm.ptr(bt),hm.ptr(t2r),hm.ptr(out),ctypes.c_void_p(0),ctypes.c_void_p(0),
-         *[I64(x) for x in [q.stride(0),q.stride(1),k.stride(0),k.stride(1),k.stride(2),v.stride(0),v.stride(1),v.stride(2),out.stride(0),out.stride(1),idx.stride(0),bt.stride(0)]],
-         *[I32(x) for x in [q.shape[0],k.shape[0],k.shape[1],bt.shape[1],bt.shape[0],2]]])
+    args=[hm.ptr(q),hm.ptr(k),hm.ptr(v),hm.ptr(idx),hm.ptr(bt),hm.ptr(t2r),hm.ptr(out),ctypes.c_void_p(0),ctypes.c_void_p(0),
+          *[I64(x) for x in [q.stride(0),q.stride(1),k.stride(0),k.stride(1),k.stride(2),v.stride(0),v.stride(1),v.stride(2),out.stride(0),out.stride(1),idx.stride(0),bt.stride(0)]],
+          *[I32(x) for x in [q.shape[0],k.shape[0],k.shape[1],bt.shape[1],bt.shape[0],2]]]
+    if TAU_V5_I8:
+        gp = hm.ptr(gate) if gate is not None else ctypes.c_void_p(0)
+        sg0 = int(gate.stride(0)) if gate is not None else 0
+        sg1 = int(gate.stride(1)) if gate is not None else 0
+        args.extend([gp, I64(sg0), I64(sg1)])
+    module.launch(TAU_FN,(q.shape[0],2,1) if (TAU_V5_I8 or TAU_V4) else ((q.shape[0]+3)//4,2,1),(128,1,1) if (TAU_V5_I8 or TAU_V4) else (384,1,1), args)
 
 
 def _dec_module():
@@ -145,7 +150,10 @@ def attention(q,cache,idx,bt,t2r,out=None,*,gate=None,gate_applied_out=None):
     if os.environ.get('HTR_KV8_TAU','1')!='1' or not admitted(q,k,v,idx,bt,t2r,out):
         _STATE['split_calls']+=1
         return _split(q,cache,idx,bt,t2r,out)
-    _launch(q,k,v,idx,bt,t2r,out); _STATE['tau_calls']+=1
+    use_g = (TAU_V5_I8 and gate is not None and gate.is_cuda and gate.shape == q.shape and gate.dtype == torch.bfloat16 and gate.stride(2) == 1)
+    _launch(q,k,v,idx,bt,t2r,out,gate if use_g else None); _STATE['tau_calls']+=1
+    if use_g and gate_applied_out is not None:
+        gate_applied_out.append(True)
     if _STATE['selfchecks']<int(os.environ.get('HTR_KV8_CHECKS','8')):
         ref=_split(q,cache,idx,bt,t2r,torch.full_like(q,float('nan')))
         torch.cuda.synchronize()

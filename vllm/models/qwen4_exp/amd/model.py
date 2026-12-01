@@ -842,7 +842,72 @@ class Qwen4ExpForCausalLM(
             self,
             ignore_unexpected_suffixes=_QWEN4_EXP_IGNORED_MISSING_SUFFIXES.copy(),
         )
-        return loader.load_weights(weights, mapper=mapper)
+        loaded = loader.load_weights(weights, mapper=mapper)
+        # v0.3.0 post-load unified-memory hygiene & 20 MiB segment compaction (ported from ERNIE v0.2.13)
+        try:
+            import ctypes as _ctypes
+            import gc as _gc
+            import os as _os
+            import sys as _sys
+            _am = _sys.modules.get("htr_moe_serve.arena")
+            if _am is not None and hasattr(_am, "_PREFETCH"):
+                for _pf in list(_am._PREFETCH.values()):
+                    try:
+                        _pf.close()
+                    except Exception:
+                        pass
+                _am._PREFETCH.clear()
+            if torch.cuda.is_available() and _os.environ.get("HTR_QWEN_COMPACT_SEGMENTS", "1") == "1":
+                _gc.collect()
+                torch.cuda.empty_cache()
+                _snap = torch.cuda.memory_snapshot()
+                _stranded_ranges = []
+                for _seg in _snap:
+                    _tot = int(_seg.get("total_size", 0))
+                    _act = int(_seg.get("allocated_size", 0))
+                    if (_tot - _act) >= 8 * 1024 * 1024 and _act <= 10 * 1024 * 1024:
+                        _addr = int(_seg["address"])
+                        _stranded_ranges.append((_addr, _addr + _tot))
+                if _stranded_ranges:
+                    def _in_stranded(ptr: int) -> bool:
+                        for _lo, _hi in _stranded_ranges:
+                            if _lo <= ptr < _hi:
+                                return True
+                        return False
+                    _saved = []
+                    _seen = set()
+                    for _mod in self.modules():
+                        for _pname, _param in list(_mod._parameters.items()):
+                            if _param is not None and _param.is_cuda:
+                                _ptr = _param.untyped_storage().data_ptr()
+                                if _in_stranded(_ptr) and _ptr not in _seen and _param.is_contiguous():
+                                    _seen.add(_ptr)
+                                    _dev = _param.device
+                                    _cpu = _param.detach().to("cpu", copy=True)
+                                    _param.data = torch.empty(0, dtype=_param.dtype, device="cpu")
+                                    _saved.append((lambda c, d, p=_param: setattr(p, "data", c.to(d)), _cpu, _dev))
+                        for _bname, _buf in list(_mod._buffers.items()):
+                            if _buf is not None and _buf.is_cuda:
+                                _ptr = _buf.untyped_storage().data_ptr()
+                                if _in_stranded(_ptr) and _ptr not in _seen and _buf.is_contiguous():
+                                    _seen.add(_ptr)
+                                    _dev = _buf.device
+                                    _cpu = _buf.detach().to("cpu", copy=True)
+                                    _mod._buffers[_bname] = torch.empty(0, dtype=_buf.dtype, device="cpu")
+                                    _saved.append((lambda c, d, m=_mod, k=_bname: m._buffers.__setitem__(k, c.to(d)), _cpu, _dev))
+                    if _saved:
+                        _gc.collect()
+                        torch.cuda.empty_cache()
+                        for _setter, _cpu_obj, _dev in _saved:
+                            _setter(_cpu_obj, _dev)
+                        del _saved
+            _gc.collect()
+            _ctypes.CDLL("libc.so.6").malloc_trim(0)
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+        except Exception:
+            pass
+        return loaded
 
 
 class Qwen4ExpProcessingInfo(Qwen3VLProcessingInfo):

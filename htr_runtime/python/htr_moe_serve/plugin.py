@@ -431,8 +431,9 @@ def decode_route_k6(ar, x, ids32, w32):
     else:
         E.k6_gemv(kf, M, ar['qw'], ar['qoff'], ar['kexp'], ar['scales'], ar['su'], ar['sv'], ge, gr, gn, x, s['part'],
                   s['cnt_gu'], s['gu'], R.cbscale(), *sp, R.FENCE_RA)
+    sp_dn = R.spadk_dn(ar)
     return E.k6_gemv_dn_fused(kf, M, ar['qw'], ar['qoff'], ar['kexp'], ar['scales'], ar['su'], ar['sv'], ge, gr, gn, s['gu'],
-                              s['part'], s['cnt_dn'], s['dn'], R.cbscale(), *sp, R.FENCE_RA, slot, w32, ng, s['cnt_c2'], sg,
+                              s['part'], s['cnt_dn'], s['dn'], R.cbscale(), *sp_dn, R.FENCE_RA, slot, w32, ng, s['cnt_c2'], sg,
                               A_)   # sh_g = A: first shared group (== the group count in phase A, so never hit)
 
 

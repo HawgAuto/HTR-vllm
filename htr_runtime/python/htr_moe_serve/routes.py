@@ -61,6 +61,17 @@ def spadk(ar):
     return tuple(int(ar['_spad'].get(k, 0)) for k in (3, 4, 5))
 
 
+def spadk_dn(ar):
+    sd = ar.get('_spad_dn')
+    if sd is not None:
+        return tuple(int(sd.get(k, 0)) for k in (3, 4, 5))
+    return spadk(ar)
+
+
+def clear_prefill_scratch():
+    _V2.clear()
+
+
 def decode_route(ar, x, ids32, w32):
     """x bf16 [T, 2560] contiguous, ids32 int32 [T, 10] contiguous (-1 = no expert), w32 f32 [T, 10] contiguous; T <= 8."""
     T = x.shape[0]
@@ -74,7 +85,7 @@ def decode_route(ar, x, ids32, w32):
     E.moe_gemv(0, kf, M, ar['qw'], ar['qoff'], ar['kexp'], ar['scales'], ar['su'], ar['sv'], ge, gr, gn, x, s['part'], s['cnt_gu'],
                s['gu'], BPS_GU, cbscale(), *sp, FENCE_RA)
     E.moe_gemv(1, kf, M, ar['qw'], ar['qoff'], ar['kexp'], ar['scales'], ar['su'], ar['sv'], ge, gr, gn, s['gu'], s['part'], s['cnt_dn'],
-               s['dn'], BPS_DN, cbscale(), *sp, FENCE_RA)
+               s['dn'], BPS_DN, cbscale(), *spadk_dn(ar), FENCE_RA)
     return E.moe_combine(s['dn'], slot, w32)
 
 
@@ -88,7 +99,7 @@ def decode_route_fused(ar, x, ids32, w32):
     E.moe_gemv(0, kf, M, ar['qw'], ar['qoff'], ar['kexp'], ar['scales'], ar['su'], ar['sv'], ge, gr, gn, x, s['part'], s['cnt_gu'],
                s['gu'], BPS_GU, cbscale(), *sp, FENCE_RA)
     return E.moe_gemv_dn_fused(kf, M, ar['qw'], ar['qoff'], ar['kexp'], ar['scales'], ar['su'], ar['sv'], ge, gr, gn, s['gu'], s['part'],
-                               s['cnt_dn'], s['dn'], BPS_DN, cbscale(), *sp, FENCE_RA, slot, w32, ng, s['cnt_c2'])
+                               s['cnt_dn'], s['dn'], BPS_DN, cbscale(), *spadk_dn(ar), FENCE_RA, slot, w32, ng, s['cnt_c2'])
 
 
 def chunk_route(ar, x, ids32, w32):
@@ -150,7 +161,7 @@ def v2_route(ar, x, ids, w):
     dev, Pn = x.device, sid.numel()
     sc = _V2.setdefault(str(dev), {})
     need = dict(A1=(Pn * A.H, torch.float16), Y1=(Pn * 2 * A.I, torch.bfloat16), A2=(Pn * A.I, torch.float16),
-                Y2=(Pn * A.H, torch.bfloat16), S=(Pn, torch.float32), inv=(idc.numel(), torch.int32))
+                S=(Pn, torch.float32), inv=(idc.numel(), torch.int32))
     if use_hpf5 or use_hpf4:
         nb = Pn // 16
         need['grp_y'] = (nb, torch.int32)
@@ -163,21 +174,21 @@ def v2_route(ar, x, ids, w):
     K = ar['_K']
     if use_hpf5:
         bmw = HPF5_BMW if HPF5_BMW in (64, 128) else (64 if x.shape[0] <= 3200 else 128)
-        nt = HPF5_NT if HPF5_NT in (0, 1) else (1 if bmw == 64 else 0)
+        nt = HPF5_NT if HPF5_NT in (0, 1) else 0
         return hpf5_ext().hpf5v2_forward(x.contiguous(), sid.to(torch.int32), eid.to(torch.int32), ntpp.to(torch.int32), wc, ar['qw'], ar['qoff'],
-                                         ar['scales'], ar['su'], ar['sv'], cbscale(), K, int(ar['_spad'].get(K, 0)), sc['A1'], sc['Y1'],
-                                         sc['A2'], sc['Y2'], sc['S'], sc['inv'], nsat, sc['grp_y'], sc['grp_nblk'], sc['grp_cnt'], 31, bmw, nt)
+                                         ar['scales'], ar['su'], ar['sv'], cbscale(), K, (int(ar['_spad'].get(K, 0)) if int(ar.get('_spad_dn', ar['_spad']).get(K, 0)) == int(ar['_spad'].get(K, 0)) else (0x40000000 | (int(ar.get('_spad_dn', ar['_spad']).get(K, 0)) << 16) | int(ar['_spad'].get(K, 0)))), sc['A1'], sc['Y1'],
+                                         sc['A2'], sc['A1'][:Pn * A.H].view(torch.bfloat16), sc['S'], sc['inv'], nsat, sc['grp_y'], sc['grp_nblk'], sc['grp_cnt'], 31, bmw, nt)
     if use_hpf4:
         return hpf4_ext().hpf4_forward(x.contiguous(), sid.to(torch.int32), eid.to(torch.int32), ntpp.to(torch.int32), wc, ar['qw'], ar['qoff'],
                                        ar['scales'], ar['su'], ar['sv'], cbscale(), K, int(ar['_spad'].get(K, 0)), sc['A1'], sc['Y1'],
-                                       sc['A2'], sc['Y2'], sc['S'], sc['inv'], nsat, sc['grp_y'], sc['grp_nblk'], sc['grp_cnt'], 31)
+                                       sc['A2'], sc['A1'][:Pn * A.H].view(torch.bfloat16), sc['S'], sc['inv'], nsat, sc['grp_y'], sc['grp_nblk'], sc['grp_cnt'], 31)
     if HPF3:
         return hpf3_ext().hpf3_forward(x.contiguous(), sid.to(torch.int32), eid.to(torch.int32), ntpp.to(torch.int32), wc, ar['qw'], ar['qoff'],
                                        ar['scales'], ar['su'], ar['sv'], cbscale(), K, int(ar['_spad'].get(K, 0)), sc['A1'], sc['Y1'],
-                                       sc['A2'], sc['Y2'], sc['S'], sc['inv'], nsat, 31)
+                                       sc['A2'], sc['A1'][:Pn * A.H].view(torch.bfloat16), sc['S'], sc['inv'], nsat, 31)
     return hpf2_ext().hpf2_forward(x.contiguous(), sid.to(torch.int32), eid.to(torch.int32), ntpp.to(torch.int32), wc, ar['qw'], ar['qoff'],
                                    ar['scales'], ar['su'], ar['sv'], cbscale(), K, int(ar['_spad'].get(K, 0)), sc['A1'], sc['Y1'],
-                                   sc['A2'], sc['Y2'], sc['S'], sc['inv'], nsat, 31)
+                                   sc['A2'], sc['A1'][:Pn * A.H].view(torch.bfloat16), sc['S'], sc['inv'], nsat, 31)
 
 
 def route_name(T):

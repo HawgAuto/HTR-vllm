@@ -126,6 +126,13 @@ def iter_p2_experts(d, L, man, info=None):
             yield int(x['e']), int(ck['K']), x['packed']
 
 
+
+def _spad_dn_for(spadk, k):
+    env = os.environ.get('HTR_MOE_SPAD_DN', '0')
+    if env == '-1':
+        return int(spadk.get(k, 0))
+    return int(env) if int(k) == 4 else int(spadk.get(k, 0))
+
 def build_arena_cpu(experts, spadk=DEFAULT_SPADK):
     """experts: iterable of (e, K, packed{gate,up,down}) covering 0..511 exactly once -> dict of CPU tensors (e12 v2 layout)."""
     per, kk = {}, {}
@@ -143,6 +150,7 @@ def build_arena_cpu(experts, spadk=DEFAULT_SPADK):
         if not torch.equal(p['gate']['su'], p['up']['su']):
             raise ValueError(f'expert {e}: gate/up su differ')
         pk = spadk.get(k, 0)
+        pk_dn = _spad_dn_for(spadk, k)
         o = []
         for r in ROLES:
             m, n = GEOM[r]
@@ -153,7 +161,7 @@ def build_arena_cpu(experts, spadk=DEFAULT_SPADK):
                     or p[r]['su'].numel() != n // 8 or p[r]['sv'].dtype != torch.uint8 or p[r]['su'].dtype != torch.uint8:
                 raise ValueError(f'expert {e} {r}: scales/su/sv geometry or dtype')
             rows_r = m // 16
-            cols_r = (n // 16) * (8 * k) + pk
+            cols_r = (n // 16) * (8 * k) + (pk_dn if r == 'down' else pk)
             o.append(off)
             off += rows_r * cols_r
         qoff.append(o)
@@ -174,14 +182,16 @@ def build_arena_cpu(experts, spadk=DEFAULT_SPADK):
     for e in range(NE):
         k, p = kk[e], per[e]
         pk = spadk.get(k, 0)
+        pk_dn = _spad_dn_for(spadk, k)
         for ri, r in enumerate(ROLES):
             m, n = GEOM[r]
             rows_r = m // 16
             raw_cols = (n // 16) * (8 * k)
-            cols_r = raw_cols + pk
+            pr = pk_dn if r == 'down' else pk
+            cols_r = raw_cols + pr
             o0 = qoff[e][ri]
             q = p[r]['qweight'].contiguous().view(rows_r, raw_cols)
-            if pk:
+            if pr:
                 dst_v = qw[o0:o0 + rows_r * cols_r].view(rows_r, cols_r)
                 dst_v[:, :raw_cols].copy_(q)
                 dst_v[:, raw_cols:].zero_()
@@ -267,8 +277,9 @@ def _load_layer_fast_cpu(d, L, man, K, spadk, info):
         files_info.append([rel, want_h])
 
     pk = int(spadk.get(K, 0))
+    pk_dn = _spad_dn_for(spadk, K)
     w_gu = (I // 16) * ((H // 16) * (8 * K) + pk)
-    w_dn = (H // 16) * ((I // 16) * (8 * K) + pk)
+    w_dn = (H // 16) * ((I // 16) * (8 * K) + pk_dn)
     w_e = 2 * w_gu + w_dn
     e_idx = torch.arange(NE, dtype=torch.int64)
     qoff = torch.empty((NE, 3), dtype=torch.int64)
@@ -288,7 +299,7 @@ def _load_layer_fast_cpu(d, L, man, K, spadk, info):
     scales = torch.empty(NE * SC_ES, dtype=torch.float16)
     sv = torch.empty(NE * SV_ES, dtype=torch.uint8)
     su = torch.empty(NE * SU_ES, dtype=torch.uint8)
-    ok = fa.load_layer_fast(fds, offs, szs, ebases, int(K), pk, qw, qoff, scales, sv, su)
+    ok = fa.load_layer_fast(fds, offs, szs, ebases, int(K), pk, qw, qoff, scales, sv, su, pk_dn) if pk_dn != pk else fa.load_layer_fast(fds, offs, szs, ebases, int(K), pk, qw, qoff, scales, sv, su)
     if not ok:
         return None
     if sh_qw_off is not None:
@@ -322,6 +333,7 @@ def load_layer(spec, L, man, dev=None):
     # uniform layer -> fixed-K kernel launch (e12: mixed vs fixed within 1 us for uniform recipes); spad per K (e12 v2)
     a['_K'] = a['_kf'] = int(spec['K'])
     a['_spad'] = {int(k): int(v) for k, v in spec['spad'].items()}
+    a['_spad_dn'] = {int(k): _spad_dn_for(spadk, int(k)) for k in (3, 4, 5)}
     a['_meta'] = dict(L=L, K=spec['K'], files=len(info['files']), files_sha256=hashlib.sha256(
         json.dumps(info['files']).encode()).hexdigest(), read_build_s=round(t1 - t0, 2), to_dev_s=round(time.time() - t1, 2),
         bytes=int(sum(v.numel() * v.element_size() for v in a.values() if isinstance(v, torch.Tensor))))
@@ -347,8 +359,9 @@ class _PinnedSlotPipeline:
         self._spadk = {int(k): int(v) for k, v in spec['spad'].items()}
         self._K = int(spec['K'])
         pk = int(self._spadk.get(self._K, 0))
+        pk_dn = _spad_dn_for(self._spadk, self._K)
         w_gu = (I // 16) * ((H // 16) * (8 * self._K) + pk)
-        w_dn = (H // 16) * ((I // 16) * (8 * self._K) + pk)
+        w_dn = (H // 16) * ((I // 16) * (8 * self._K) + pk_dn)
         w_e = 2 * w_gu + w_dn
         e_idx = torch.arange(NE, dtype=torch.int64)
         self._qoff = torch.empty((NE, 3), dtype=torch.int64)
@@ -364,6 +377,7 @@ class _PinnedSlotPipeline:
             self._sh_qw_off = self._total_words
             self._total_words += sh_words
         self._pk = pk
+        self._pk_dn = pk_dn
         self._free_q = queue.Queue(maxsize=2)
         self._h2d_q = queue.Queue(maxsize=2)
         self._io_thread = threading.Thread(target=self._io_loop, name='htr-moe-io', daemon=True)
@@ -406,7 +420,7 @@ class _PinnedSlotPipeline:
                     ebases.append(int(f[1:-3]))
                     files_info.append([rel, want_h])
                 qw, scales, sv, su = slot
-                ok = self._fa.load_layer_fast(fds, offs, szs, ebases, self._K, self._pk, qw, self._qoff, scales, sv, su)
+                ok = self._fa.load_layer_fast(fds, offs, szs, ebases, self._K, self._pk, qw, self._qoff, scales, sv, su, self._pk_dn) if self._pk_dn != self._pk else self._fa.load_layer_fast(fds, offs, szs, ebases, self._K, self._pk, qw, self._qoff, scales, sv, su)
                 if not ok:
                     raise RuntimeError(f'HTR MoE L{L}: load_layer_fast failed')
                 read_s = time.time() - t0
@@ -450,6 +464,7 @@ class _PinnedSlotPipeline:
                 self._free_q.put(slot)
                 out['_K'] = out['_kf'] = self._K
                 out['_spad'] = dict(self._spadk)
+                out['_spad_dn'] = {int(k): _spad_dn_for(self._spadk, int(k)) for k in (3, 4, 5)}
                 out['_meta'] = dict(
                     L=L, K=self._K, files=len(files_info),
                     files_sha256=hashlib.sha256(json.dumps(files_info).encode()).hexdigest(),
@@ -523,8 +538,14 @@ class Prefetcher:
 
     def get(self, L):
         if self._pipe is not None:
-            return self._pipe.get(L)
-        return self.futs[L].result()
+            res = self._pipe.get(L)
+            self._pipe.futs.pop(L, None)
+            return res
+        fut = self.futs.pop(L)
+        res = fut.result()
+        if not self.futs:
+            self.close()
+        return res
 
     def close(self):
         if self.pool is not None:

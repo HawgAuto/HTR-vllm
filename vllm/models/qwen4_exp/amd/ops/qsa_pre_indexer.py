@@ -578,7 +578,7 @@ def qsa_pre_indexer(
         and q_norm_weight.dtype == torch.bfloat16
         and k_norm_weight.dtype == torch.bfloat16
         and (table_free or cos_sin_cache.dtype == torch.bfloat16)
-        and (not table_free or inv_freq.dtype == torch.float32)
+        and (not table_free or inv_freq.dtype in (torch.float32, torch.float64))
         and positions.dtype == torch.int64
         and logical_positions.dtype == torch.int64
         and state_slots.dtype == torch.int64
@@ -601,7 +601,7 @@ def qsa_pre_indexer(
                 _hm.ptr(q_norm_weight), F32(float(eps)),
                 _hm.ptr(q_out), I64(q_out.stride(0)), I64(q_out.stride(1)),
                 I32(num_tokens), I32(num_q_heads),
-                I32(int(is_2d_positions)), I32(int(section[1])), I32(int(section[2])), I32(int(table_free)),
+                I32(int(is_2d_positions)), I32(int(section[1])), I32(int(section[2])), I32(0 if not table_free else (2 if inv_freq.dtype == torch.float64 else 1)),
             ],
         )
         if num_k_work > 0:
@@ -625,7 +625,7 @@ def qsa_pre_indexer(
                     I32(num_tokens), I32(state_cache.shape[0]), I32(compressed_cache.shape[0]), I32(num_k_work),
                     I32(int(compress_ratio)), I32(state_cache.shape[1]), I32(compressed_cache.shape[1]),
                     I32(int(is_2d_positions)), I32(int(is_k_mrope)), I32(int(cache_has_rope_pos)),
-                    I32(int(section[1])), I32(int(section[2])), I32(int(table_free)),
+                    I32(int(section[1])), I32(int(section[2])), I32(0 if not table_free else (2 if inv_freq.dtype == torch.float64 else 1)),
                 ],
             )
         return

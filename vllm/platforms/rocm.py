@@ -442,6 +442,8 @@ def use_rocm_custom_paged_attention(
 
 @cache
 def flash_attn_triton_available() -> bool:
+    if os.environ.get("VLLM_ROCM_USE_AITER") == "0":
+        return False
     if not on_gfx1x():
         return False
     try:
@@ -458,16 +460,18 @@ def flash_attn_triton_available() -> bool:
             except (ImportError, ValueError):
                 return False
 
-        if not (
-            _has_spec("flash_attn.flash_attn_triton_amd")
-            or _has_spec("aiter.ops.triton._triton_kernels.flash_attn_triton_amd")
-        ):
+        if os.environ.get("VLLM_ROCM_USE_AITER") == "0":
             return False
         if os.environ.get("FLASH_ATTENTION_TRITON_AMD_ENABLE") != "TRUE":
             logger.info_once(
                 "Set FLASH_ATTENTION_TRITON_AMD_ENABLE=TRUE to enable "
                 "Flash Attention Triton backend on RDNA."
             )
+            return False
+        if not (
+            _has_spec("flash_attn.flash_attn_triton_amd")
+            or _has_spec("aiter.ops.triton._triton_kernels.flash_attn_triton_amd")
+        ):
             return False
         return True
     except ImportError:

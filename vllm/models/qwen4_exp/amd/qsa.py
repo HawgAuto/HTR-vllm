@@ -203,12 +203,14 @@ class Qwen4ExpQSAFlashAttentionBackend(FlashAttentionBackend):
     @classmethod
     def customize_spec(cls, spec: AttentionSpec) -> AttentionSpec:
         from vllm.v1.kv_cache_interface import KVQuantMode
-        if _KV4_ENABLED and spec.kv_quant_mode == KVQuantMode.INT4_PER_TOKEN_HEAD:
+        _kv4_on = _gl_os.environ.get("HTR_KV4_ENABLE", "0") == "1"
+        _kv8_on = _gl_os.environ.get("HTR_KV8_ENABLE", "0") == "1"
+        if _kv4_on and spec.kv_quant_mode == KVQuantMode.INT4_PER_TOKEN_HEAD:
             if spec.dtype != torch.uint8 or spec.head_size != 256 or spec.num_kv_heads != 2:
                 raise ValueError("HTR INT4 main KV requires TP1 head256 KV2")
             from vllm.v1.attention.backends.triton_attn import TritonAttentionBackend
             return TritonAttentionBackend.customize_spec(spec)
-        if _KV8_ENABLED and spec.kv_quant_mode == KVQuantMode.INT8_PER_TOKEN_HEAD:
+        if _kv8_on and spec.kv_quant_mode == KVQuantMode.INT8_PER_TOKEN_HEAD:
             if spec.dtype != torch.int8 or spec.head_size != 256 or spec.num_kv_heads != 2:
                 raise ValueError("HTR INT8 main KV is qualified only for TP1 head256 KV2")
             from vllm.v1.attention.backends.triton_attn import TritonAttentionBackend
@@ -424,10 +426,11 @@ class Qwen4ExpQSAFlashAttentionImpl(FlashAttentionImpl):
             raise NotImplementedError("QSA does not support sliding-window attention")
 
         num_tokens = attn_metadata.num_actual_tokens
-        if _GL_OUT_TAIL:
-            # rows [:num_tokens] are zeroed by htr_qsa.attention(zero_fallback=True) before the kernel runs;
-            # only the tail keeps the zero-init here.
-            output[num_tokens:].zero_()
+        if _GL_OUT_TAIL or _kv8_mode(self.kv_cache_dtype):
+            # rows [:num_tokens] are overwritten completely by KV8 TAU/decode_union/split (or zeroed by htr_qsa);
+            # only zero any padded tail rows.
+            if num_tokens < output.shape[0]:
+                output[num_tokens:].zero_()
         else:
             output.zero_()
         if num_tokens == 0:
@@ -651,18 +654,17 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             and supports_main_prepare(
                 self.rotary_emb, self.head_dim, self.num_heads, self.num_kv_heads
             )
-            and self.kv_cache_dtype not in _PACKED_CACHE_DTYPES
+            and (self.kv_cache_dtype not in _PACKED_CACHE_DTYPES or _kv8_mode(self.kv_cache_dtype))
         )
         max_tokens = vllm_config.scheduler_config.max_num_batched_tokens
-        self.register_buffer(
-            "topk_indices_buffer",
-            torch.empty(
-                max_tokens,
-                self.indexer.output_width,
-                dtype=torch.int32,
-            ),
-            persistent=False,
-        )
+        _tk_key = (max_tokens, self.indexer.output_width)
+        _shared_tk = getattr(Qwen4ExpQSAAttention, "_SHARED_TOPK_BUF", None)
+        if _shared_tk is None or _shared_tk[0] != _tk_key:
+            _buf = torch.empty(max_tokens, self.indexer.output_width, dtype=torch.int32)
+            Qwen4ExpQSAAttention._SHARED_TOPK_BUF = (_tk_key, _buf)
+        else:
+            _buf = _shared_tk[1]
+        self.register_buffer("topk_indices_buffer", _buf, persistent=False)
 
         static_context = vllm_config.compilation_config.static_forward_context
         if self.layer_name in static_context:
@@ -739,7 +741,7 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
                 rotary_dim=int(self.rotary_emb.rotary_dim),
                 mrope_section=getattr(self.rotary_emb, "mrope_section", None),
                 gate_out=gate,
-                inv_freq=getattr(self.rotary_emb, "inv_freq", None) if _tf else None,
+                inv_freq=(getattr(self.rotary_emb, "inv_freq_div_2pi", None) if getattr(self.rotary_emb, "inv_freq_div_2pi", None) is not None else getattr(self.rotary_emb, "inv_freq", None)) if _tf else None,
                 mscale=float(getattr(self.rotary_emb, "mscale", 1.0)),
             )
             main_outputs = (main_q, gate)
@@ -822,6 +824,27 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
                 )
             flat_output = attn_output.view(num_tokens, -1)
             if not _GF_ON:
+                _qw_o = getattr(self.o_proj, "htr_qweight", None)
+                if (
+                    _qw_o is not None
+                    and getattr(self.o_proj, "tp_size", 1) == 1
+                    and flat_output.is_cuda
+                    and flat_output.dtype == torch.bfloat16
+                    and gate.dtype == torch.bfloat16
+                    and _qw_o.dim() == 3
+                    and _qw_o.shape[2] == 40
+                ):
+                    from htr import ops as _htr_ops
+                    _bias_o = None if getattr(self.o_proj, "skip_bias_add", False) else getattr(self.o_proj, "bias", None)
+                    return _htr_ops.sigmoid_mul_linear(
+                        flat_output,
+                        gate.view(num_tokens, -1),
+                        _qw_o,
+                        self.o_proj.htr_scales,
+                        self.o_proj.htr_su,
+                        self.o_proj.htr_sv,
+                        _bias_o,
+                    )
                 flat_output = flat_output * torch.sigmoid(gate.view(num_tokens, -1))
             output, _ = self.o_proj(flat_output)
             return output

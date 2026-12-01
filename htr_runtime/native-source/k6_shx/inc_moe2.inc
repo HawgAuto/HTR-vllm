@@ -157,7 +157,11 @@ __device__ __forceinline__ void tile_loop(const uint32_t* __restrict__ qm, size_
   }
 }
 
-__device__ __forceinline__ float silu_f(float g) { return g / (1.0f + __expf(-g)); }
+__device__ __forceinline__ float inc_rcpf_nr(float d) {
+  float r = __builtin_amdgcn_rcpf(d);
+  return r * __builtin_fmaf(-d, r, 2.0f);
+}
+__device__ __forceinline__ float silu_f(float g) { return g * inc_rcpf_nr(1.0f + __expf(-g)); }
 
 template <int KF, int M, int PH, int FUSE = 0>
 __global__ __launch_bounds__(256) void k_e82_moe(MoeArgs a) {

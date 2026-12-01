@@ -338,24 +338,34 @@ def _out_ok(out_buf, q, v, T):
             and out_buf.shape[1] == T and tuple(out_buf.shape[2:]) == tuple(v.shape[2:]) and out_buf.dtype == q.dtype)
 
 
-def _run_into(chunk_fn, c: GDNCall, tensors, h0, out_flat):
+def _run_into(chunk_fn, c: GDNCall, tensors, h0, out_flat, fused_norm_gate=None):
     q, k, v, g, b = (_take(c, t) for t in tensors)
+    kw = dict(core_attn_out=out_flat)
+    if fused_norm_gate is not None:
+        kw["fused_norm_gate"] = fused_norm_gate
     return chunk_fn(q=q, k=k, v=v, g=g, beta=b, initial_state=h0, output_final_state=True, cu_seqlens=c.cu,
-                    chunk_indices=c.ci, chunk_offsets=c.co, use_qk_l2norm_in_kernel=False, core_attn_out=out_flat)
+                    chunk_indices=c.ci, chunk_offsets=c.co, use_qk_l2norm_in_kernel=False, **kw)
 
 
-def gdn_two_call(chunk_fn, ck: GDNCheckpoint, q, k, v, g, beta, initial_state, ssm_state, prefill_state_indices, out_buf=None):
+def gdn_two_call(chunk_fn, ck: GDNCheckpoint, q, k, v, g, beta, initial_state, ssm_state, prefill_state_indices, out_buf=None, fused_norm_gate=None):
     """Chunk-aligned restart prefill (see GDNCheckpoint). Returns (output, final_state) like chunk_fn."""
     tensors = (q, k, v, g, beta)
     if ck.single and ck.call1 is None:
         # 0 < o < CHUNK (a == 0): restart straight from initial_state (1 call for out+final, 1 short call for ckpt)
-        o3, f3 = _run(chunk_fn, ck.call3, tensors, initial_state)
-        _, f2 = _run(chunk_fn, ck.call2, tensors, initial_state)
-        if _out_ok(out_buf, q, v, ck.num_prefill_tokens):
-            out_buf.copy_(o3)
-            o = out_buf
+        if _out_ok(out_buf, q, v, ck.num_prefill_tokens) and _gdn_direct_out_on():
+            _fng3 = None
+            if fused_norm_gate is not None:
+                _z, _w, _eps, _is_sig, _done = fused_norm_gate
+                _fng3 = (_z[:ck.num_prefill_tokens], _w, _eps, _is_sig, _done)
+            o, f3 = _run_into(chunk_fn, ck.call3, tensors, initial_state, out_buf.view(-1), fused_norm_gate=_fng3)
         else:
-            o = o3
+            o3, f3 = _run(chunk_fn, ck.call3, tensors, initial_state)
+            if _out_ok(out_buf, q, v, ck.num_prefill_tokens):
+                out_buf.copy_(o3)
+                o = out_buf
+            else:
+                o = o3
+        _, f2 = _run(chunk_fn, ck.call2, tensors, initial_state)
         ssm_state[prefill_state_indices] = f3.to(ssm_state.dtype)
         ssm_state[ck.state_idx] = f2.to(ssm_state.dtype)
         STATS['gdn_layer_exports'] += 1
@@ -364,9 +374,22 @@ def gdn_two_call(chunk_fn, ck: GDNCheckpoint, q, k, v, g, beta, initial_state, s
         per_tok = out_buf[0, 0].numel()
         flat = out_buf.view(-1)
         a = ck.call1.hi
-        o1, f1 = _run_into(chunk_fn, ck.call1, tensors, initial_state, flat[: a * per_tok])
+        _fng1 = _fng3 = None
+        _d1 = _d3 = None
+        if fused_norm_gate is not None:
+            _z, _w, _eps, _is_sig, _done = fused_norm_gate
+            _d1 = [False]
+            _d3 = [False]
+            _fng1 = (_z[:a], _w, _eps, _is_sig, _d1)
+            _fng3 = (_z[a:ck.num_prefill_tokens], _w, _eps, _is_sig, _d3)
+        o1, f1 = _run_into(chunk_fn, ck.call1, tensors, initial_state, flat[: a * per_tok], fused_norm_gate=_fng1)
         state_a = f1.index_select(0, ck.ck_rows)
-        o3, f3 = _run_into(chunk_fn, ck.call3, tensors, state_a, flat[a * per_tok: ck.num_prefill_tokens * per_tok])
+        o3, f3 = _run_into(chunk_fn, ck.call3, tensors, state_a, flat[a * per_tok: ck.num_prefill_tokens * per_tok], fused_norm_gate=_fng3)
+        if fused_norm_gate is not None:
+            if _d1[0] and _d3[0]:
+                fused_norm_gate[4][0] = True
+            elif _d1[0] != _d3[0]:
+                raise RuntimeError("direct gdn fused_norm_gate partial apply mismatch")
         if o1.data_ptr() != flat.data_ptr() or o3.data_ptr() != flat[a * per_tok:].data_ptr():
             raise RuntimeError('direct gdn direct-out: chunk_fn did not write into the supplied buffer')
         ckpt_state = state_a

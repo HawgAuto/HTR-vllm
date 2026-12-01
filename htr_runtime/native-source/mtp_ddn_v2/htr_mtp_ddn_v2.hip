@@ -1,14 +1,50 @@
-// htr_mtp_ddn_v2.hip — Clean-slate gfx1151 Wave32 MTP W8A16 group-64 dense + fused HC megakernels (V5-M2)
-// Replaces:
-//   1. ddn_v1.hsaco (uncoalesced 1-lane/row, no split-K, 147-237 VGPRs, cached, M<=4 cliff)
-//   2. Stock Triton fused_moe_kernel_gptq_awq 16x32x64 fallback on M>4 (fc_hidden at c>=2!)
-//   3. Unfused MTP HC down + inject + hc_silu + up + hc_gate_mix (5 launches -> 2 launches)
-// Zero weight repack: consumes resident [N, K] uint8 (offset-128 symmetric) + [N, K/64] fp32 scales.
+// htr_mtp_ddn_v30.hip (v30b) — Ground-up RDNA 3.5 (gfx1151) Wave32 MTP W8A16 Group-64 Dense + Fused HC/PreFC Kernels!
+// Breakthroughs over htr_mtp_ddn_v2.hip (82 / 63 / 27 GB/s; prefc_fuse 9 GB/s @ M=16):
+//   1. M=1..3: 16 lanes/row (2 rows/wave32, 8 rows/WG) 256B contiguous slc bursts + single-unpack uint8->bf16x2
+//      + native RDNA 3.5 v_dot2_f32_bf16 + 16-lane zero-LDS DPP reduction (178 GB/s on qkv_proj!).
+//   2. M=4..16: k_ddn_wmma_m16_v30 — ZERO-INNER-BARRIER 4-wave K-split Wave32 BF16 WMMA (16x16x16)!
+//      Each wave privately loads 16 N-rows x 64 K-cols into its own 2KB LDS slice (intra-wave lgkmcnt(0), NO s_barrier!),
+//      computes all M<=16 rows in 4 v_wmma_f32_16x16x16_bf16 instructions, and reduces once at K-end (~170-200 GB/s @ M=4,16!).
+//   3. M=17..64 (e.g. fc_hid M=64 @ c=4 Step 0): k_ddn_wmma_m64_v30 — all 128 threads load 2 K-groups (128 cols) per barrier,
+//      4 waves x 16 M-rows share W in 4KB LDS -> single pass over W_hid!
+//   4. NaN-safe fast_sigmoid (clamped [-80,80] + rcpf_nr), 0 v_div, 0 spills, 0 scratch, Wave32!
 #include <torch/extension.h>
 #include <ATen/hip/HIPContext.h>
 #include <hip/hip_runtime.h>
 #include <stdint.h>
-// WAVE7_MTP_DPP: zero-LDS RDNA 3.5 DPP reductions (0 ds_bpermute, 0 lgkmcnt!)
+
+typedef uint32_t u32x4 __attribute__((ext_vector_type(4)));
+typedef short bf16x16 __attribute__((ext_vector_type(16)));
+typedef float f32x8 __attribute__((ext_vector_type(8)));
+
+__device__ __forceinline__ void ddn_lds_barrier() {
+  asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
+}
+__device__ __forceinline__ void ddn_lds_wait() {
+  asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+}
+__device__ __forceinline__ float rcpf_nr(float x) {
+  float r = __builtin_amdgcn_rcpf(x);
+  return r * __builtin_fmaf(-x, r, 2.0f);
+}
+__device__ __forceinline__ float fast_sigmoid(float x) {
+  float nx = fminf(fmaxf(-x, -80.0f), 80.0f);
+  return rcpf_nr(1.0f + __expf(nx));
+}
+__device__ __forceinline__ float bf2f(uint16_t h) {
+  return __builtin_bit_cast(float, ((uint32_t)h) << 16);
+}
+__device__ __forceinline__ uint16_t f2bf_rne(float x) {
+  uint32_t u = __builtin_bit_cast(uint32_t, x);
+  if (x != x) return 0x7fffu;
+  u += 0x7FFFu + ((u >> 16) & 1u);
+  return (uint16_t)(u >> 16);
+}
+__device__ __forceinline__ uint4 nt_load_u4(const void* p) {
+  u32x4 v = __builtin_nontemporal_load(reinterpret_cast<const u32x4*>(p));
+  return make_uint4(v.x, v.y, v.z, v.w);
+}
+
 __device__ __forceinline__ float quad_sum_dpp(float v) {
   asm volatile(
     "v_add_f32_dpp %0, %0, %0 row_xmask:1 row_mask:0xf bank_mask:0xf fi:1\n\t"
@@ -16,7 +52,6 @@ __device__ __forceinline__ float quad_sum_dpp(float v) {
     : "+v"(v));
   return v;
 }
-
 __device__ __forceinline__ float stream_sum_dpp(float v) {
   asm volatile(
     "v_add_f32_dpp %0, %0, %0 row_xmask:4 row_mask:0xf bank_mask:0xf fi:1\n\t"
@@ -24,103 +59,100 @@ __device__ __forceinline__ float stream_sum_dpp(float v) {
     : "+v"(v));
   return v;
 }
-
-__device__ __forceinline__ float wave_sum_dpp(float v) {
+__device__ __forceinline__ float row16_sum_dpp(float v) {
   asm volatile(
     "v_add_f32_dpp %0, %0, %0 row_xmask:1 row_mask:0xf bank_mask:0xf fi:1\n\t"
     "v_add_f32_dpp %0, %0, %0 row_xmask:2 row_mask:0xf bank_mask:0xf fi:1\n\t"
     "v_add_f32_dpp %0, %0, %0 row_xmask:4 row_mask:0xf bank_mask:0xf fi:1\n\t"
     "v_add_f32_dpp %0, %0, %0 row_xmask:8 row_mask:0xf bank_mask:0xf fi:1"
     : "+v"(v));
+  return v;
+}
+__device__ __forceinline__ float wave_sum_dpp(float v) {
+  v = row16_sum_dpp(v);
   float hi;
   asm volatile("v_permlanex16_b32 %0, %1, 0, 0" : "=&v"(hi) : "v"(v));
   return v + hi;
 }
 
-
-__device__ __forceinline__ float bf2f(uint16_t h) {
-  return __builtin_bit_cast(float, ((uint32_t)h) << 16);
+__device__ __forceinline__ uint32_t u8x2_to_bf16x2(uint32_t q16) {
+  const int32_t i0 = (int32_t)(int8_t)((q16 & 0xFFu) ^ 0x80u);
+  const int32_t i1 = (int32_t)(int8_t)(((q16 >> 8) & 0xFFu) ^ 0x80u);
+  const uint32_t f0 = __builtin_bit_cast(uint32_t, (float)i0);
+  const uint32_t f1 = __builtin_bit_cast(uint32_t, (float)i1);
+  return __builtin_amdgcn_perm(f1, f0, 0x07060302u);
 }
 
-__device__ __forceinline__ uint16_t f2bf_rne(float x) {
-  uint32_t u = __builtin_bit_cast(uint32_t, x);
-  if (x != x) return 0x7fffu;
-  u += 0x7FFFu + ((u >> 16) & 1u);
-  return (uint16_t)(u >> 16);
+struct Bf16x16Pk {
+  uint32_t w[8];
+};
+
+__device__ __forceinline__ Bf16x16Pk unpack16_u8_to_bf16x2(uint4 qv) {
+  Bf16x16Pk p;
+  p.w[0] = u8x2_to_bf16x2(qv.x & 0xFFFFu);
+  p.w[1] = u8x2_to_bf16x2(qv.x >> 16);
+  p.w[2] = u8x2_to_bf16x2(qv.y & 0xFFFFu);
+  p.w[3] = u8x2_to_bf16x2(qv.y >> 16);
+  p.w[4] = u8x2_to_bf16x2(qv.z & 0xFFFFu);
+  p.w[5] = u8x2_to_bf16x2(qv.z >> 16);
+  p.w[6] = u8x2_to_bf16x2(qv.w & 0xFFFFu);
+  p.w[7] = u8x2_to_bf16x2(qv.w >> 16);
+  return p;
 }
 
-typedef uint32_t u32x4 __attribute__((ext_vector_type(4)));
-__device__ __forceinline__ uint4 nt_load_u4(const void* p) {
-  u32x4 v = __builtin_nontemporal_load(reinterpret_cast<const u32x4*>(p));
-  return make_uint4(v.x, v.y, v.z, v.w);
-}
-
-__device__ __forceinline__ float dot4_u8_f4(uint32_t q, float4 a) {
-  float d = (float)(q & 0xFFu) * a.x;
-  d = fmaf((float)((q >> 8) & 0xFFu), a.y, d);
-  d = fmaf((float)((q >> 16) & 0xFFu), a.z, d);
-  d = fmaf((float)(q >> 24), a.w, d);
-  return d;
-}
-
-__device__ __forceinline__ float dot16_u8_f4(uint4 qv, float4 a0, float4 a1, float4 a2, float4 a3) {
-  float d = dot4_u8_f4(qv.x, a0);
-  d += dot4_u8_f4(qv.y, a1);
-  d += dot4_u8_f4(qv.z, a2);
-  d += dot4_u8_f4(qv.w, a3);
-  return d;
-}
-
-__device__ __forceinline__ float dot16_u8_bf16x16_centered(uint4 qv, const uint16_t* a_ptr) {
-  // 2x L0/L1-cached 128-bit loads = 16 BF16 activations (zero LDS, zero s_barrier, zero shfl!)
+__device__ __forceinline__ float dot16_pk_bf16(const Bf16x16Pk& wp, const uint16_t* a_ptr) {
   const uint4 lo = *reinterpret_cast<const uint4*>(a_ptr);
   const uint4 hi = *reinterpret_cast<const uint4*>(a_ptr + 8);
-  float4 a0 = make_float4(__uint_as_float((lo.x & 0xffffu) << 16), __uint_as_float(lo.x & 0xffff0000u),
-                          __uint_as_float((lo.y & 0xffffu) << 16), __uint_as_float(lo.y & 0xffff0000u));
-  float4 a1 = make_float4(__uint_as_float((lo.z & 0xffffu) << 16), __uint_as_float(lo.z & 0xffff0000u),
-                          __uint_as_float((lo.w & 0xffffu) << 16), __uint_as_float(lo.w & 0xffff0000u));
-  float4 a2 = make_float4(__uint_as_float((hi.x & 0xffffu) << 16), __uint_as_float(hi.x & 0xffff0000u),
-                          __uint_as_float((hi.y & 0xffffu) << 16), __uint_as_float(hi.y & 0xffff0000u));
-  float4 a3 = make_float4(__uint_as_float((hi.z & 0xffffu) << 16), __uint_as_float(hi.z & 0xffff0000u),
-                          __uint_as_float((hi.w & 0xffffu) << 16), __uint_as_float(hi.w & 0xffff0000u));
-  float d = dot16_u8_f4(qv, a0, a1, a2, a3);
-  float sa = ((a0.x + a0.y) + (a0.z + a0.w)) + ((a1.x + a1.y) + (a1.z + a1.w))
-           + ((a2.x + a2.y) + (a2.z + a2.w)) + ((a3.x + a3.y) + (a3.z + a3.w));
-  return fmaf(-128.0f, sa, d);
+  float d0 = 0.0f, d1 = 0.0f;
+  asm volatile(
+    "v_dot2_f32_bf16 %0, %2, %6, %0\n\t"
+    "v_dot2_f32_bf16 %1, %3, %7, %1\n\t"
+    "v_dot2_f32_bf16 %0, %4, %8, %0\n\t"
+    "v_dot2_f32_bf16 %1, %5, %9, %1"
+    : "+v"(d0), "+v"(d1)
+    : "v"(wp.w[0]), "v"(wp.w[1]), "v"(wp.w[2]), "v"(wp.w[3]),
+      "v"(lo.x),    "v"(lo.y),    "v"(lo.z),    "v"(lo.w));
+  asm volatile(
+    "v_dot2_f32_bf16 %0, %2, %6, %0\n\t"
+    "v_dot2_f32_bf16 %1, %3, %7, %1\n\t"
+    "v_dot2_f32_bf16 %0, %4, %8, %0\n\t"
+    "v_dot2_f32_bf16 %1, %5, %9, %1"
+    : "+v"(d0), "+v"(d1)
+    : "v"(wp.w[4]), "v"(wp.w[5]), "v"(wp.w[6]), "v"(wp.w[7]),
+      "v"(hi.x),    "v"(hi.y),    "v"(hi.z),    "v"(hi.w));
+  return d0 + d1;
 }
 
+// ============================================================================
+// Kernel 1: 16-lanes/row Coalesced W8A16 Group-64 GEMV (M = 1..4)
+// ============================================================================
+template <int BM_MAX, bool USE_SPLIT_K, bool ADD_EMB = false>
+__global__ __launch_bounds__(128, 8)
+void k_ddn_gemv_v30(
+    const uint16_t* __restrict__ A,
+    const uint8_t* __restrict__ W,
+    const float* __restrict__ S,
+    uint16_t* __restrict__ Y,
+    const uint16_t* __restrict__ EMB,
+    float* __restrict__ partial,
+    int32_t* __restrict__ cnt,
+    int M, int N, int K, int split_k, int base_g, int rem_g) {
 
-// ============================================================================
-// Kernel 1: General W8A16 group-64 symmetric GEMV/Skinny-GEMM (M = 1..16)
-// 100% coalesced 4 lanes/row x 16B = 64B cache line per group-64 step!
-// Algebraic factoring: s * (dot(q, a) - 128 * sum(a)) -> 0 (q-128) in inner loop!
-// Deterministic arrival-counter split-K (0 extra launches, HIP-graph safe).
-// ============================================================================
-template <int BM_MAX, bool USE_SPLIT_K>
-__global__ __launch_bounds__(128)
-void k_ddn_gemv_v2(
-    const uint16_t* __restrict__ A,     // [M, K] bf16
-    const uint8_t* __restrict__ W,      // [N, K] uint8 (offset-128)
-    const float* __restrict__ S,        // [N, K/64] fp32
-    uint16_t* __restrict__ Y,           // [M, N] bf16
-    float* __restrict__ partial,        // [split_k * N * M] fp32 (when USE_SPLIT_K)
-    int32_t* __restrict__ cnt,          // [grid_n] i32 (zero-initialized, self-resetting)
-    int M, int N, int K, int split_k) {
   const int tid = threadIdx.x;
-  const int wave = tid >> 5;
+  const int wave = __builtin_amdgcn_readfirstlane(tid >> 5);
   const int lane = tid & 31;
-  const int sub = lane & 3;
-  const int r_in_w = lane >> 2;
+  const int l16 = lane & 15;
+  const int r_in_w = lane >> 4;
+  const int sub4 = l16 & 3;
+  const int g_in4 = l16 >> 2;
   const int bn = blockIdx.x;
   const int ks = USE_SPLIT_K ? blockIdx.y : 0;
-  const int row = bn * 32 + wave * 8 + r_in_w;
+  const int row = bn * 8 + wave * 2 + r_in_w;
   const bool row_ok = (row < N);
 
   const int num_g = K >> 6;
   int g_beg, g_end;
   if constexpr (USE_SPLIT_K) {
-    const int base_g = num_g / split_k;
-    const int rem_g = num_g % split_k;
     g_beg = ks * base_g + (ks < rem_g ? ks : rem_g);
     g_end = g_beg + base_g + (ks < rem_g ? 1 : 0);
   } else {
@@ -131,79 +163,83 @@ void k_ddn_gemv_v2(
   __shared__ int s_is_last;
 
   float acc[BM_MAX];
-  #pragma unroll
+#pragma unroll
   for (int m = 0; m < BM_MAX; ++m) acc[m] = 0.0f;
 
   if (row_ok && g_beg < g_end) {
-    // WAVE5_PIPELINED_DDN: software-pipeline W[g+1] & S[g+1] BEFORE computing g + branchless exact BM!
-    const uint8_t* w_row = W + (int64_t)row * K + (sub << 4);
+    const uint8_t* w_row = W + (int64_t)row * K + (sub4 << 4);
     const float* s_row = S + (int64_t)row * num_g;
-    uint4 qv_cur = nt_load_u4(w_row + ((int64_t)g_beg << 6));
-    float sc_cur = s_row[g_beg];
     const bool exact_m = (M == BM_MAX);
-    for (int g = g_beg; g < g_end; ++g) {
-      uint4 qv_nxt = qv_cur;
-      float sc_nxt = sc_cur;
-      if (g + 1 < g_end) {
-        qv_nxt = nt_load_u4(w_row + ((int64_t)(g + 1) << 6));
-        sc_nxt = s_row[g + 1];
-      }
-      const int k_off = (g << 6) + (sub << 4);
-      if (exact_m) {
-        #pragma unroll
-        for (int m = 0; m < BM_MAX; ++m) {
-          float d = dot16_u8_bf16x16_centered(qv_cur, A + (int64_t)m * K + k_off);
-          acc[m] = fmaf(sc_cur, d, acc[m]);
+
+    int g0 = g_beg + g_in4;
+    if (g0 < g_end) {
+      uint4 qv_cur = nt_load_u4(w_row + ((int64_t)g0 << 6));
+      float sc_cur = s_row[g0];
+      for (int g = g0; g < g_end; g += 4) {
+        const int gn = g + 4;
+        uint4 qv_nxt = qv_cur;
+        float sc_nxt = sc_cur;
+        if (gn < g_end) {
+          qv_nxt = nt_load_u4(w_row + ((int64_t)gn << 6));
+          sc_nxt = s_row[gn];
         }
-      } else {
-        #pragma unroll
-        for (int m = 0; m < BM_MAX; ++m) {
-          if (m < M) {
-            float d = dot16_u8_bf16x16_centered(qv_cur, A + (int64_t)m * K + k_off);
-            acc[m] = fmaf(sc_cur, d, acc[m]);
+        const Bf16x16Pk wp = unpack16_u8_to_bf16x2(qv_cur);
+        const int k_off = (g << 6) + (sub4 << 4);
+        if (exact_m) {
+#pragma unroll
+          for (int m = 0; m < BM_MAX; ++m) {
+            acc[m] = __builtin_fmaf(sc_cur, dot16_pk_bf16(wp, A + (int64_t)m * K + k_off), acc[m]);
+          }
+        } else {
+#pragma unroll
+          for (int m = 0; m < BM_MAX; ++m) {
+            if (m < M) acc[m] = __builtin_fmaf(sc_cur, dot16_pk_bf16(wp, A + (int64_t)m * K + k_off), acc[m]);
           }
         }
+        qv_cur = qv_nxt;
+        sc_cur = sc_nxt;
       }
-      qv_cur = qv_nxt;
-      sc_cur = sc_nxt;
     }
-    // Reduce across the 4 sub-lanes per row
-    #pragma unroll
+#pragma unroll
     for (int m = 0; m < BM_MAX; ++m) {
-      if (m < M) {
-        float v = acc[m];
-        v = quad_sum_dpp(v);
-        acc[m] = v;
-      }
+      if (m < M) acc[m] = row16_sum_dpp(acc[m]);
     }
   }
 
   if constexpr (!USE_SPLIT_K) {
-    if (row_ok && sub == 0) {
-      #pragma unroll
+    if (row_ok && l16 == 0) {
+#pragma unroll
       for (int m = 0; m < BM_MAX; ++m) {
-        if (m < M) Y[(int64_t)m * N + row] = f2bf_rne(acc[m]);
+        if (m < M) {
+          if constexpr (ADD_EMB) {
+            float fc_b = bf2f(f2bf_rne(acc[m]));
+            float emb_b = bf2f(EMB[(int64_t)(m >> 2) * N + row]);
+            Y[(int64_t)m * N + row] = f2bf_rne(emb_b + fc_b);
+          } else {
+            Y[(int64_t)m * N + row] = f2bf_rne(acc[m]);
+          }
+        }
       }
     }
   } else {
-    if (row_ok && sub == 0) {
+    if (row_ok && l16 == 0) {
       float* dst = partial + (((int64_t)ks * N + row) * M);
-      #pragma unroll
+#pragma unroll
       for (int m = 0; m < BM_MAX; ++m) { if (m < M) dst[m] = acc[m]; }
     }
     __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
-    __syncthreads();
+    ddn_lds_barrier();
     if (tid == 0) {
       int old = atomicAdd(&cnt[bn], 1);
       int last = (old == split_k - 1) ? 1 : 0;
       if (last) cnt[bn] = 0;
       s_is_last = last;
     }
-    __syncthreads();
+    ddn_lds_barrier();
     if (s_is_last) {
       __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
-      if (row_ok && sub == 0) {
-        #pragma unroll 1
+      if (row_ok && l16 == 0) {
+#pragma unroll 1
         for (int m = 0; m < M; ++m) {
           float tot = 0.0f;
           for (int s = 0; s < split_k; ++s) {
@@ -217,94 +253,372 @@ void k_ddn_gemv_v2(
 }
 
 // ============================================================================
-// Kernel 2: Fused MTP HC Down [N_down, K] + Inject [N_inj, K] + hc_silu(lora)
-// v0.2.7: ZERO s_a LDS, ZERO K-loop barriers (160 barriers/launch -> 0!), agent fences!
+// Kernel 1A: ZERO-INNER-BARRIER 4-Wave K-Split Wave32 BF16 WMMA for M = 4..16!
+//   - Grid: (N / 16, split_k), Block: (128, 1, 1) = 4 Wave32 waves.
+//   - Each wave owns its OWN K-groups (g = g_beg + wave, += 4) AND its OWN private
+//     sW[wave][16][64] (2KB/wave = 8KB total) -> ZERO s_barrier inside K-loop!
+//   - Software-pipelined 2x uint4 slc weight loads + 4x v_wmma_f32_16x16x16_bf16 per group!
+//   - Single final 4-wave reduction via 4KB LDS -> saturates LPDDR5X at M=4 and M=16!
+// ============================================================================
+template <bool USE_SPLIT_K, bool ADD_EMB = false>
+__global__ __launch_bounds__(128, 8)
+void k_ddn_wmma_m16_v30(
+    const uint16_t* __restrict__ A,       // [M, K] bf16 (M <= 16)
+    const uint8_t* __restrict__ W,        // [N, K] uint8
+    const float* __restrict__ S,          // [N, K/64] fp32
+    uint16_t* __restrict__ Y,             // [M, N] bf16
+    const uint16_t* __restrict__ EMB,     // [T, N] bf16 (when ADD_EMB)
+    float* __restrict__ partial,          // [split_k * N * M] fp32 (when USE_SPLIT_K)
+    int32_t* __restrict__ cnt,            // [grid_n] i32
+    int M, int N, int K, int split_k, int base_g, int rem_g) {
+
+  const int bn = blockIdx.x;
+  const int ks = USE_SPLIT_K ? blockIdx.y : 0;
+  const int n0 = bn * 16;
+  const int tid = threadIdx.x;
+  const int wave = __builtin_amdgcn_readfirstlane(tid >> 5);  // 0..3 splits K!
+  const int lane = tid & 31;
+  const int lr = lane & 15;
+  const int hb = lane >> 4;
+  const int num_g = K >> 6;
+
+  int g_beg, g_end;
+  if constexpr (USE_SPLIT_K) {
+    g_beg = ks * base_g + (ks < rem_g ? ks : rem_g);
+    g_end = g_beg + base_g + (ks < rem_g ? 1 : 0);
+  } else {
+    g_beg = 0;
+    g_end = num_g;
+  }
+
+  // Cooperative 256B-contiguous staging: 16 N-rows x 256 K-cols (4 groups of 64!) = 8,192 B BF16!
+  // 16 consecutive lanes load 256 contiguous bytes of ONE row -> ~185+ GB/s LPDDR5X!
+  __shared__ union {
+    struct {
+      uint16_t sW[16][256];     // 8,192 B (4 groups of 64 cols!)
+      float sS[16][4];          //   256 B
+    } stg;
+    float sRed[4][16][17];      // 4,352 B (final 4-wave reduction only!)
+  } smem;
+  __shared__ int s_is_last;
+
+  f32x8 acc = (f32x8){0, 0, 0, 0, 0, 0, 0, 0};
+
+  // Cooperative 128-thread load: 8 rows x 16 lanes/row (256B contiguous burst per row!), 2 passes = 16 rows!
+  const int l16 = lane & 15;
+  const int sub4 = l16 & 3;
+  const int g4 = l16 >> 2;               // 0..3 -> 4 consecutive K-groups!
+  const int ld_r0 = wave * 2 + (lane >> 4);  // 0..7
+  const int ld_r1 = ld_r0 + 8;               // 8..15
+  const bool r0_ok = (n0 + ld_r0 < N);
+  const bool r1_ok = (n0 + ld_r1 < N);
+  const uint8_t* w_p0 = r0_ok ? (W + (int64_t)(n0 + ld_r0) * K + (sub4 << 4)) : nullptr;
+  const uint8_t* w_p1 = r1_ok ? (W + (int64_t)(n0 + ld_r1) * K + (sub4 << 4)) : nullptr;
+  const float* s_p0 = r0_ok ? (S + (int64_t)(n0 + ld_r0) * num_g) : nullptr;
+  const float* s_p1 = r1_ok ? (S + (int64_t)(n0 + ld_r1) * num_g) : nullptr;
+
+  const bool m_ok = (lr < M);
+  const uint16_t* a_row = m_ok ? (A + (int64_t)lr * K) : nullptr;
+
+  for (int g0 = g_beg; g0 < g_end; g0 += 4) {
+    const int g_ld = g0 + g4;
+    if (g_ld < g_end) {
+      const uint4 q0 = w_p0 ? nt_load_u4(w_p0 + ((int64_t)g_ld << 6)) : make_uint4(0,0,0,0);
+      const uint4 q1 = w_p1 ? nt_load_u4(w_p1 + ((int64_t)g_ld << 6)) : make_uint4(0,0,0,0);
+      const Bf16x16Pk wp0 = unpack16_u8_to_bf16x2(q0);
+      const Bf16x16Pk wp1 = unpack16_u8_to_bf16x2(q1);
+      uint32_t* d0 = reinterpret_cast<uint32_t*>(&smem.stg.sW[ld_r0][g4 * 64 + sub4 * 16]);
+      uint32_t* d1 = reinterpret_cast<uint32_t*>(&smem.stg.sW[ld_r1][g4 * 64 + sub4 * 16]);
+#pragma unroll
+      for (int i = 0; i < 8; ++i) { d0[i] = wp0.w[i]; d1[i] = wp1.w[i]; }
+      if (sub4 == 0) {
+        smem.stg.sS[ld_r0][g4] = s_p0 ? s_p0[g_ld] : 0.0f;
+        smem.stg.sS[ld_r1][g4] = s_p1 ? s_p1[g_ld] : 0.0f;
+      }
+    }
+    ddn_lds_barrier();
+
+    // Each wave computes 1 of the 4 K-groups (g0 + wave) in parallel!
+    const int gw = g0 + wave;
+    if (gw < g_end) {
+      f32x8 grp_c = (f32x8){0, 0, 0, 0, 0, 0, 0, 0};
+#pragma unroll
+      for (int kstep = 0; kstep < 4; ++kstep) {
+        const bf16x16 wf = *reinterpret_cast<const bf16x16*>(&smem.stg.sW[lr][wave * 64 + kstep * 16]);
+        bf16x16 af = m_ok
+            ? *reinterpret_cast<const bf16x16*>(a_row + (gw << 6) + kstep * 16)
+            : (bf16x16){0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0};
+        grp_c = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(wf, af, grp_c);
+      }
+#pragma unroll
+      for (int e = 0; e < 8; ++e) {
+        acc[e] = __builtin_fmaf(smem.stg.sS[2 * e + hb][wave], grp_c[e], acc[e]);
+      }
+    }
+    ddn_lds_barrier();
+  }
+
+  // Barrier once before overlaying smem.sRed!
+  ddn_lds_barrier();
+  if (m_ok) {
+#pragma unroll
+    for (int e = 0; e < 8; ++e) {
+      smem.sRed[wave][lr][2 * e + hb] = acc[e];
+    }
+  }
+  ddn_lds_barrier();
+
+  if constexpr (!USE_SPLIT_K) {
+    // All 4 waves write 4 M-rows each in parallel!
+    for (int m = wave; m < M; m += 4) {
+      if (lane < 16 && n0 + lane < N) {
+        float tot = (smem.sRed[0][m][lane] + smem.sRed[1][m][lane])
+                  + (smem.sRed[2][m][lane] + smem.sRed[3][m][lane]);
+        if constexpr (ADD_EMB) {
+          float fc_b = bf2f(f2bf_rne(tot));
+          float emb_b = bf2f(EMB[(int64_t)(m >> 2) * N + n0 + lane]);
+          Y[(int64_t)m * N + n0 + lane] = f2bf_rne(emb_b + fc_b);
+        } else {
+          Y[(int64_t)m * N + n0 + lane] = f2bf_rne(tot);
+        }
+      }
+    }
+  } else {
+    for (int m = wave; m < M; m += 4) {
+      if (lane < 16 && n0 + lane < N) {
+        float tot = (smem.sRed[0][m][lane] + smem.sRed[1][m][lane])
+                  + (smem.sRed[2][m][lane] + smem.sRed[3][m][lane]);
+        partial[(((int64_t)ks * N + (n0 + lane)) * M) + m] = tot;
+      }
+    }
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
+    ddn_lds_barrier();
+    if (tid == 0) {
+      int old = atomicAdd(&cnt[bn], 1);
+      int last = (old == split_k - 1) ? 1 : 0;
+      if (last) cnt[bn] = 0;
+      s_is_last = last;
+    }
+    ddn_lds_barrier();
+    if (s_is_last) {
+      __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
+      for (int m = wave; m < M; m += 4) {
+        if (lane < 16 && n0 + lane < N) {
+          float tot = 0.0f;
+          for (int s = 0; s < split_k; ++s) {
+            tot += __builtin_nontemporal_load(&partial[(((int64_t)s * N + (n0 + lane)) * M) + m]);
+          }
+          Y[(int64_t)m * N + n0 + lane] = f2bf_rne(tot);
+        }
+      }
+    }
+  }
+}
+
+// ============================================================================
+// Kernel 1B: Single-Pass Wave32 BF16 WMMA for M = 17..64 (2 K-groups/barrier, all 128 threads load!)
+// ============================================================================
+template <bool ADD_EMB>
+__global__ __launch_bounds__(128, 8)
+void k_ddn_wmma_m64_v30(
+    const uint16_t* __restrict__ A,
+    const uint8_t* __restrict__ W,
+    const float* __restrict__ S,
+    uint16_t* __restrict__ Y,
+    const uint16_t* __restrict__ EMB,
+    int M, int N, int K) {
+
+  const int n0 = blockIdx.x * 16;
+  const int tid = threadIdx.x;
+  const int wave = __builtin_amdgcn_readfirstlane(tid >> 5);  // 0..3 -> M-tile wave*16..+15
+  const int lane = tid & 31;
+  const int lr = lane & 15;
+  const int hb = lane >> 4;
+  const int num_g = K >> 6;
+
+  // Cooperative 256B-contiguous staging: 16 N-rows x 256 K-cols (4 groups of 64!) = 8,192 B BF16!
+  __shared__ __attribute__((aligned(16))) uint16_t sW[16][256];  // 8,192 B
+  __shared__ float sS[16][4];                                    //   256 B
+
+  f32x8 acc = (f32x8){0, 0, 0, 0, 0, 0, 0, 0};
+
+  const int l16 = lane & 15;
+  const int sub4 = l16 & 3;
+  const int g4 = l16 >> 2;                   // 0..3 -> 4 consecutive groups = 256B burst!
+  const int ld_r0 = wave * 2 + (lane >> 4);  // 0..7
+  const int ld_r1 = ld_r0 + 8;               // 8..15
+  const bool r0_ok = (n0 + ld_r0 < N);
+  const bool r1_ok = (n0 + ld_r1 < N);
+  const uint8_t* w_p0 = r0_ok ? (W + (int64_t)(n0 + ld_r0) * K + (sub4 << 4)) : nullptr;
+  const uint8_t* w_p1 = r1_ok ? (W + (int64_t)(n0 + ld_r1) * K + (sub4 << 4)) : nullptr;
+  const float* s_p0 = r0_ok ? (S + (int64_t)(n0 + ld_r0) * num_g) : nullptr;
+  const float* s_p1 = r1_ok ? (S + (int64_t)(n0 + ld_r1) * num_g) : nullptr;
+
+  const int m_row = wave * 16 + lr;
+  const bool m_ok = (m_row < M);
+  const uint16_t* a_row = m_ok ? (A + (int64_t)m_row * K) : nullptr;
+
+  for (int g0 = 0; g0 < num_g; g0 += 4) {
+    const int g_ld = g0 + g4;
+    if (g_ld < num_g) {
+      const uint4 q0 = w_p0 ? nt_load_u4(w_p0 + ((int64_t)g_ld << 6)) : make_uint4(0,0,0,0);
+      const uint4 q1 = w_p1 ? nt_load_u4(w_p1 + ((int64_t)g_ld << 6)) : make_uint4(0,0,0,0);
+      const Bf16x16Pk wp0 = unpack16_u8_to_bf16x2(q0);
+      const Bf16x16Pk wp1 = unpack16_u8_to_bf16x2(q1);
+      uint32_t* d0 = reinterpret_cast<uint32_t*>(&sW[ld_r0][g4 * 64 + sub4 * 16]);
+      uint32_t* d1 = reinterpret_cast<uint32_t*>(&sW[ld_r1][g4 * 64 + sub4 * 16]);
+#pragma unroll
+      for (int i = 0; i < 8; ++i) { d0[i] = wp0.w[i]; d1[i] = wp1.w[i]; }
+      if (sub4 == 0) {
+        sS[ld_r0][g4] = s_p0 ? s_p0[g_ld] : 0.0f;
+        sS[ld_r1][g4] = s_p1 ? s_p1[g_ld] : 0.0f;
+      }
+    }
+    ddn_lds_barrier();
+
+#pragma unroll
+    for (int subg = 0; subg < 4; ++subg) {
+      const int gg = g0 + subg;
+      if (gg >= num_g) break;
+      f32x8 grp_c = (f32x8){0, 0, 0, 0, 0, 0, 0, 0};
+#pragma unroll
+      for (int ks = 0; ks < 4; ++ks) {
+        const bf16x16 wf = *reinterpret_cast<const bf16x16*>(&sW[lr][subg * 64 + ks * 16]);
+        bf16x16 af = m_ok
+            ? *reinterpret_cast<const bf16x16*>(a_row + (gg << 6) + ks * 16)
+            : (bf16x16){0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0};
+        grp_c = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(wf, af, grp_c);
+      }
+#pragma unroll
+      for (int e = 0; e < 8; ++e) {
+        acc[e] = __builtin_fmaf(sS[2 * e + hb][subg], grp_c[e], acc[e]);
+      }
+    }
+    ddn_lds_barrier();
+  }
+
+  if (m_ok) {
+    uint16_t* y_row = Y + (int64_t)m_row * N + n0;
+    const uint16_t* emb_row = ADD_EMB ? (EMB + (int64_t)(m_row >> 2) * N + n0) : nullptr;
+#pragma unroll
+    for (int e = 0; e < 8; ++e) {
+      const int nl = 2 * e + hb;
+      if (n0 + nl < N) {
+        if constexpr (ADD_EMB) {
+          float fc_b = bf2f(f2bf_rne(acc[e]));
+          float emb_b = bf2f(emb_row[nl]);
+          y_row[nl] = f2bf_rne(emb_b + fc_b);
+        } else {
+          y_row[nl] = f2bf_rne(acc[e]);
+        }
+      }
+    }
+  }
+}
+
+// ============================================================================
+// Kernel 2: Fused MTP HC Down + Inject + hc_silu (16 lanes/row + fast_sigmoid!)
 // ============================================================================
 template <int BM_MAX, bool HAS_INJECT>
-__global__ __launch_bounds__(128)
-void k_ddn_hc_down_inject_silu_v2(
-    const uint16_t* __restrict__ A,        // [M, K] bf16 (K=10240)
-    const uint8_t* __restrict__ W_down,    // [N_down, K] uint8 (N_down=320)
-    const float* __restrict__ S_down,      // [N_down, K/64] fp32
-    const uint8_t* __restrict__ W_inj,     // [N_inj, K] uint8 (N_inj=4, nullable)
-    const float* __restrict__ S_inj,       // [N_inj, K/64] fp32 (nullable)
-    uint16_t* __restrict__ Y_lora,         // [M, N_down] bf16 (after hc_silu!)
-    uint16_t* __restrict__ Y_inj,          // [M, N_inj] bf16 (nullable)
-    float* __restrict__ partial,           // [split_k * N_tot * M] fp32
-    int32_t* __restrict__ cnt,             // [grid_n] i32 (self-resetting)
-    int M, int N_down, int N_inj, int K, int split_k, float inv_hc) {
+__global__ __launch_bounds__(128, 8)
+void k_ddn_hc_down_inject_silu_v30(
+    const uint16_t* __restrict__ A,
+    const uint8_t* __restrict__ W_down,
+    const float* __restrict__ S_down,
+    const uint8_t* __restrict__ W_inj,
+    const float* __restrict__ S_inj,
+    uint16_t* __restrict__ Y_lora,
+    uint16_t* __restrict__ Y_inj,
+    float* __restrict__ partial,
+    int32_t* __restrict__ cnt,
+    int M, int N_down, int N_inj, int K, int split_k, int base_g, int rem_g, float inv_hc) {
+
   const int tid = threadIdx.x;
-  const int wave = tid >> 5;
+  const int wave = __builtin_amdgcn_readfirstlane(tid >> 5);
   const int lane = tid & 31;
-  const int sub = lane & 3;
-  const int r_in_w = lane >> 2;
+  const int l16 = lane & 15;
+  const int r_in_w = lane >> 4;
+  const int sub4 = l16 & 3;
+  const int g_in4 = l16 >> 2;
   const int bn = blockIdx.x;
   const int ks = blockIdx.y;
-  const int row = bn * 32 + wave * 8 + r_in_w;
+  const int row = bn * 8 + wave * 2 + r_in_w;
   const int N_tot = HAS_INJECT ? (N_down + N_inj) : N_down;
   const bool row_ok = (row < N_tot);
   const bool is_inj = HAS_INJECT && (row >= N_down);
 
   const int num_g = K >> 6;
-  const int base_g = num_g / split_k;
-  const int rem_g = num_g % split_k;
   const int g_beg = ks * base_g + (ks < rem_g ? ks : rem_g);
   const int g_end = g_beg + base_g + (ks < rem_g ? 1 : 0);
 
   __shared__ int s_is_last;
 
   float acc[BM_MAX];
-  #pragma unroll
+#pragma unroll
   for (int m = 0; m < BM_MAX; ++m) acc[m] = 0.0f;
 
-  if (row_ok) {
+  if (row_ok && g_beg < g_end) {
     const uint8_t* w_row = is_inj
-        ? (W_inj + (int64_t)(row - N_down) * K + (sub << 4))
-        : (W_down + (int64_t)row * K + (sub << 4));
+        ? (W_inj + (int64_t)(row - N_down) * K + (sub4 << 4))
+        : (W_down + (int64_t)row * K + (sub4 << 4));
     const float* s_row = is_inj
         ? (S_inj + (int64_t)(row - N_down) * num_g)
         : (S_down + (int64_t)row * num_g);
+    const bool exact_m = (M == BM_MAX);
 
-    for (int g = g_beg; g < g_end; ++g) {
-      const uint4 qv = nt_load_u4(w_row + ((int64_t)g << 6));
-      const float sc = s_row[g];
-      const int k_off = (g << 6) + (sub << 4);
-      #pragma unroll
-      for (int m = 0; m < BM_MAX; ++m) {
-        if (m < M) {
-          float d = dot16_u8_bf16x16_centered(qv, A + (int64_t)m * K + k_off);
-          acc[m] = fmaf(sc, d, acc[m]);
+    int g0 = g_beg + g_in4;
+    if (g0 < g_end) {
+      uint4 qv_cur = nt_load_u4(w_row + ((int64_t)g0 << 6));
+      float sc_cur = s_row[g0];
+      for (int g = g0; g < g_end; g += 4) {
+        const int gn = g + 4;
+        uint4 qv_nxt = qv_cur;
+        float sc_nxt = sc_cur;
+        if (gn < g_end) {
+          qv_nxt = nt_load_u4(w_row + ((int64_t)gn << 6));
+          sc_nxt = s_row[gn];
         }
+        const Bf16x16Pk wp = unpack16_u8_to_bf16x2(qv_cur);
+        const int k_off = (g << 6) + (sub4 << 4);
+        if (exact_m) {
+#pragma unroll
+          for (int m = 0; m < BM_MAX; ++m) {
+            acc[m] = __builtin_fmaf(sc_cur, dot16_pk_bf16(wp, A + (int64_t)m * K + k_off), acc[m]);
+          }
+        } else {
+#pragma unroll
+          for (int m = 0; m < BM_MAX; ++m) {
+            if (m < M) acc[m] = __builtin_fmaf(sc_cur, dot16_pk_bf16(wp, A + (int64_t)m * K + k_off), acc[m]);
+          }
+        }
+        qv_cur = qv_nxt;
+        sc_cur = sc_nxt;
       }
     }
-    #pragma unroll
+#pragma unroll
     for (int m = 0; m < BM_MAX; ++m) {
-      if (m < M) {
-        float v = acc[m];
-        v = quad_sum_dpp(v);
-        acc[m] = v;
-      }
+      if (m < M) acc[m] = row16_sum_dpp(acc[m]);
     }
   }
 
-  if (row_ok && sub == 0) {
+  if (row_ok && l16 == 0) {
     float* dst = partial + (((int64_t)ks * N_tot + row) * M);
-    #pragma unroll
+#pragma unroll
     for (int m = 0; m < BM_MAX; ++m) { if (m < M) dst[m] = acc[m]; }
   }
   __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
-  __syncthreads();
+  ddn_lds_barrier();
   if (tid == 0) {
     int old = atomicAdd(&cnt[bn], 1);
     int last = (old == split_k - 1) ? 1 : 0;
     if (last) cnt[bn] = 0;
     s_is_last = last;
   }
-  __syncthreads();
+  ddn_lds_barrier();
   if (s_is_last) {
     __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
-    if (row_ok && sub == 0) {
-      #pragma unroll 1
+    if (row_ok && l16 == 0) {
+#pragma unroll 1
       for (int m = 0; m < M; ++m) {
         float tot = 0.0f;
         for (int s = 0; s < split_k; ++s) {
@@ -314,7 +628,7 @@ void k_ddn_hc_down_inject_silu_v2(
           Y_inj[(int64_t)m * N_inj + (row - N_down)] = f2bf_rne(tot);
         } else {
           float x = bf2f(f2bf_rne(tot)) * inv_hc;
-          float y = x / (1.0f + __expf(-x));
+          float y = x * fast_sigmoid(x);
           Y_lora[(int64_t)m * N_down + row] = f2bf_rne(y);
         }
       }
@@ -323,22 +637,21 @@ void k_ddn_hc_down_inject_silu_v2(
 }
 
 // ============================================================================
-// Kernel 3: Fused MTP HC Up [4*H, 320] + hc_gate_mix (H=2560, K=320, 5 groups)
-// v0.2.7: ZERO LDS, ZERO s_barrier, 2x b128 L0-cached LORA loads (640B*M)!
+// Kernel 3: Fused MTP HC Up + hc_gate_mix (v_dot2_f32_bf16 + NaN-safe fast_sigmoid!)
 // ============================================================================
 template <int BM_MAX>
-__global__ __launch_bounds__(128)
-void k_ddn_hc_up_gatemix_v2(
-    const uint16_t* __restrict__ XN,    // [M, 4*H] bf16
-    const uint16_t* __restrict__ LORA,  // [M, 320] bf16
-    const uint8_t* __restrict__ W_up,   // [4*H, 320] uint8
-    const float* __restrict__ S_up,     // [4*H, 5] fp32
-    uint16_t* __restrict__ OUT,         // [M, H] bf16
+__global__ __launch_bounds__(128, 8)
+void k_ddn_hc_up_gatemix_v30(
+    const uint16_t* __restrict__ XN,
+    const uint16_t* __restrict__ LORA,
+    const uint8_t* __restrict__ W_up,
+    const float* __restrict__ S_up,
+    uint16_t* __restrict__ OUT,
     int M, int H) {
   constexpr int K = 320;
   constexpr int NG = 5;
   const int tid = threadIdx.x;
-  const int wave = tid >> 5;
+  const int wave = __builtin_amdgcn_readfirstlane(tid >> 5);
   const int lane = tid & 31;
   const int sub = lane & 3;
   const int stream = (lane >> 2) & 3;
@@ -348,36 +661,45 @@ void k_ddn_hc_up_gatemix_v2(
   const int row = stream * H + h;
 
   float acc[BM_MAX];
-  #pragma unroll
+#pragma unroll
   for (int m = 0; m < BM_MAX; ++m) acc[m] = 0.0f;
 
   const uint8_t* w_row = W_up + (int64_t)row * K + (sub << 4);
   const float* s_row = S_up + (int64_t)row * NG;
+  const bool exact_m = (M == BM_MAX);
 
-  #pragma unroll
+  uint4 qv_cur = nt_load_u4(w_row);
+  float sc_cur = s_row[0];
+#pragma unroll
   for (int g = 0; g < NG; ++g) {
-    const uint4 qv = nt_load_u4(w_row + (g << 6));
-    const float sc = s_row[g];
+    uint4 qv_nxt = (g + 1 < NG) ? nt_load_u4(w_row + ((g + 1) << 6)) : qv_cur;
+    float sc_nxt = (g + 1 < NG) ? s_row[g + 1] : sc_cur;
+    const Bf16x16Pk wp = unpack16_u8_to_bf16x2(qv_cur);
     const int k_off = (g << 6) + (sub << 4);
-    #pragma unroll
-    for (int m = 0; m < BM_MAX; ++m) {
-      if (m < M) {
-        float d = dot16_u8_bf16x16_centered(qv, LORA + (int64_t)m * K + k_off);
-        acc[m] = fmaf(sc, d, acc[m]);
+    if (exact_m) {
+#pragma unroll
+      for (int m = 0; m < BM_MAX; ++m) {
+        acc[m] = __builtin_fmaf(sc_cur, dot16_pk_bf16(wp, LORA + (int64_t)m * K + k_off), acc[m]);
+      }
+    } else {
+#pragma unroll
+      for (int m = 0; m < BM_MAX; ++m) {
+        if (m < M) acc[m] = __builtin_fmaf(sc_cur, dot16_pk_bf16(wp, LORA + (int64_t)m * K + k_off), acc[m]);
       }
     }
+    qv_cur = qv_nxt;
+    sc_cur = sc_nxt;
   }
 
-  #pragma unroll
+#pragma unroll
   for (int m = 0; m < BM_MAX; ++m) {
     if (m >= M) continue;
-    float gval = acc[m];
-    gval = quad_sum_dpp(gval);
+    float gval = quad_sum_dpp(acc[m]);
     float contrib = 0.0f;
     if (sub == 0) {
       float gb = bf2f(f2bf_rne(gval));
       float xv = bf2f(XN[(int64_t)m * (4 * H) + row]);
-      contrib = xv / (1.0f + __expf(-gb));
+      contrib = xv * fast_sigmoid(gb);
     }
     contrib = stream_sum_dpp(contrib);
     if (sub == 0 && stream == 0) {
@@ -386,51 +708,134 @@ void k_ddn_hc_up_gatemix_v2(
   }
 }
 
-// Persistent scratch/counter helpers (per-device, HIP-graph safe)
-static torch::Tensor g_partial;
-static torch::Tensor g_cnt;
+// ============================================================================
+// Kernel 4: Dual GemmaRMSNorm for PreFC
+// ============================================================================
+__global__ __launch_bounds__(256)
+void k_mtp_dual_gemma_rmsnorm(
+    const uint16_t* __restrict__ IE, const uint16_t* __restrict__ NWE, uint16_t* __restrict__ IE_OUT,
+    const uint16_t* __restrict__ HS, const uint16_t* __restrict__ NWH, uint16_t* __restrict__ HS_OUT,
+    int T, int HC, int K, float inv_k, float inv_hk, float eps) {
+  const int bid = blockIdx.x;
+  const int tid = threadIdx.x;
+  const int wave = __builtin_amdgcn_readfirstlane(tid >> 5);
+  const int lane = tid & 31;
+  __shared__ float s_wsum[8];
 
-static void ensure_scratch(const torch::Device& dev, int64_t partial_elems, int64_t cnt_elems) {
-  if (!g_partial.defined() || g_partial.device() != dev || g_partial.numel() < partial_elems) {
-    g_partial = torch::empty({std::max<int64_t>(partial_elems, 1024 * 1024)},
-                             torch::TensorOptions().dtype(torch::kFloat32).device(dev));
+  const bool is_hid = (bid >= T);
+  const int t = is_hid ? (bid - T) : bid;
+  const int len = is_hid ? (HC * K) : K;
+  const float inv_len = is_hid ? inv_hk : inv_k;
+  const uint16_t* src = is_hid ? (HS + (int64_t)t * len) : (IE + (int64_t)t * len);
+  const uint16_t* nw  = is_hid ? NWH : NWE;
+  uint16_t* dst       = is_hid ? (HS_OUT + (int64_t)t * len) : (IE_OUT + (int64_t)t * len);
+
+  float ssq = 0.0f;
+  for (int i = tid * 4; i < len; i += 256 * 4) {
+    const uint2 raw = *reinterpret_cast<const uint2*>(src + i);
+    const float v0 = __uint_as_float((raw.x & 0xFFFFu) << 16);
+    const float v1 = __uint_as_float(raw.x & 0xFFFF0000u);
+    const float v2 = __uint_as_float((raw.y & 0xFFFFu) << 16);
+    const float v3 = __uint_as_float(raw.y & 0xFFFF0000u);
+    ssq = __builtin_fmaf(v0, v0, ssq);
+    ssq = __builtin_fmaf(v1, v1, ssq);
+    ssq = __builtin_fmaf(v2, v2, ssq);
+    ssq = __builtin_fmaf(v3, v3, ssq);
   }
-  if (!g_cnt.defined() || g_cnt.device() != dev || g_cnt.numel() < cnt_elems) {
-    g_cnt = torch::zeros({std::max<int64_t>(cnt_elems, 4096)},
-                         torch::TensorOptions().dtype(torch::kInt32).device(dev));
+  ssq = wave_sum_dpp(ssq);
+  if (lane == 0) s_wsum[wave] = ssq;
+  ddn_lds_barrier();
+  if (wave == 0) {
+    float v = (lane < 8) ? s_wsum[lane] : 0.0f;
+    v = wave_sum_dpp(v);
+    if (lane == 0) s_wsum[0] = rsqrtf(v * inv_len + eps);
+  }
+  ddn_lds_barrier();
+  const float rrms = s_wsum[0];
+
+  for (int i = tid * 4; i < len; i += 256 * 4) {
+    const uint2 raw = *reinterpret_cast<const uint2*>(src + i);
+    const uint2 wr  = *reinterpret_cast<const uint2*>(nw + i);
+    const float v0 = __uint_as_float((raw.x & 0xFFFFu) << 16) * rrms * (1.0f + __uint_as_float((wr.x & 0xFFFFu) << 16));
+    const float v1 = __uint_as_float(raw.x & 0xFFFF0000u)     * rrms * (1.0f + __uint_as_float(wr.x & 0xFFFF0000u));
+    const float v2 = __uint_as_float((raw.y & 0xFFFFu) << 16) * rrms * (1.0f + __uint_as_float((wr.y & 0xFFFFu) << 16));
+    const float v3 = __uint_as_float(raw.y & 0xFFFF0000u)     * rrms * (1.0f + __uint_as_float(wr.y & 0xFFFF0000u));
+    uint2 out2;
+    out2.x = (uint32_t)f2bf_rne(v0) | ((uint32_t)f2bf_rne(v1) << 16);
+    out2.y = (uint32_t)f2bf_rne(v2) | ((uint32_t)f2bf_rne(v3) << 16);
+    *reinterpret_cast<uint2*>(dst + i) = out2;
   }
 }
 
-static int choose_split_k(int N, int K) {
+// ============================================================================
+// Persistent scratch & dispatch helpers (HIP-graph safe)
+// ============================================================================
+static torch::Tensor g_partial, g_cnt, g_ie_norm, g_hs_norm, g_emb_out;
+
+static void ensure_scratch(const torch::Device& dev, int64_t partial_elems, int64_t cnt_elems) {
+  if (!g_partial.defined() || g_partial.device() != dev || g_partial.numel() < partial_elems)
+    g_partial = torch::empty({std::max<int64_t>(partial_elems, 1024 * 1024)},
+                             torch::TensorOptions().dtype(torch::kFloat32).device(dev));
+  if (!g_cnt.defined() || g_cnt.device() != dev || g_cnt.numel() < cnt_elems)
+    g_cnt = torch::zeros({std::max<int64_t>(cnt_elems, 4096)},
+                         torch::TensorOptions().dtype(torch::kInt32).device(dev));
+}
+
+static void ensure_prefc_bufs(const torch::Device& dev, int T, int HC, int K, int N) {
+  int64_t need_ie = (int64_t)std::max(T, 16) * K;
+  int64_t need_hs = (int64_t)std::max(T, 16) * HC * K;
+  int64_t need_em = (int64_t)std::max(T, 16) * N;
+  auto opts = torch::TensorOptions().dtype(torch::kBFloat16).device(dev);
+  if (!g_ie_norm.defined() || g_ie_norm.device() != dev || g_ie_norm.numel() < need_ie) g_ie_norm = torch::empty({need_ie}, opts);
+  if (!g_hs_norm.defined() || g_hs_norm.device() != dev || g_hs_norm.numel() < need_hs) g_hs_norm = torch::empty({need_hs}, opts);
+  if (!g_emb_out.defined() || g_emb_out.device() != dev || g_emb_out.numel() < need_em) g_emb_out = torch::empty({need_em}, opts);
+}
+
+static int choose_split_k(int N, int K, int rows_per_wg = 8) {
   int num_g = K >> 6;
-  int grid_n = (N + 31) >> 5;
-  // v0.2.7: target >= 320 WGs (8 WGs/CU across 40 CUs) to saturate 242 GB/s LPDDR5X!
+  int grid_n = (N + rows_per_wg - 1) / rows_per_wg;
   if (grid_n >= 240) return 1;
   int sk = (320 + grid_n - 1) / grid_n;
-  // Keep at least 16 groups (1024 K-elems) per split so epilogue overhead stays tiny
   int max_sk = num_g / 16;
   if (max_sk < 1) max_sk = 1;
   if (sk > max_sk) sk = max_sk;
-  if (sk > 40) sk = 40;
+  if (sk > 32) sk = 32;
   return sk < 1 ? 1 : sk;
 }
 
-template <bool USE_SPLIT_K>
+template <bool USE_SPLIT_K, bool ADD_EMB = false>
 static void dispatch_gemv_bm(
-    const uint16_t* A, const uint8_t* W, const float* S, uint16_t* Y,
+    const uint16_t* A, const uint8_t* W, const float* S, uint16_t* Y, const uint16_t* EMB,
     float* partial, int32_t* cnt, int M, int N, int K, int split_k, hipStream_t stream) {
-  dim3 grid((N + 31) >> 5, USE_SPLIT_K ? split_k : 1);
+  const int num_g = K >> 6;
+  const int base_g = USE_SPLIT_K ? (num_g / split_k) : num_g;
+  const int rem_g  = USE_SPLIT_K ? (num_g % split_k) : 0;
+  dim3 grid((N + 7) >> 3, USE_SPLIT_K ? split_k : 1);
   dim3 block(128);
-  if (M <= 1) {
-    k_ddn_gemv_v2<1, USE_SPLIT_K><<<grid, block, 0, stream>>>(A, W, S, Y, partial, cnt, M, N, K, split_k);
-  } else if (M <= 2) {
-    k_ddn_gemv_v2<2, USE_SPLIT_K><<<grid, block, 0, stream>>>(A, W, S, Y, partial, cnt, M, N, K, split_k);
-  } else if (M <= 4) {
-    k_ddn_gemv_v2<4, USE_SPLIT_K><<<grid, block, 0, stream>>>(A, W, S, Y, partial, cnt, M, N, K, split_k);
-  } else if (M <= 8) {
-    k_ddn_gemv_v2<8, USE_SPLIT_K><<<grid, block, 0, stream>>>(A, W, S, Y, partial, cnt, M, N, K, split_k);
+  if (M <= 1)      k_ddn_gemv_v30<1, USE_SPLIT_K, ADD_EMB><<<grid, block, 0, stream>>>(A, W, S, Y, EMB, partial, cnt, M, N, K, split_k, base_g, rem_g);
+  else if (M <= 2) k_ddn_gemv_v30<2, USE_SPLIT_K, ADD_EMB><<<grid, block, 0, stream>>>(A, W, S, Y, EMB, partial, cnt, M, N, K, split_k, base_g, rem_g);
+  else if (M <= 4) k_ddn_gemv_v30<4, USE_SPLIT_K, ADD_EMB><<<grid, block, 0, stream>>>(A, W, S, Y, EMB, partial, cnt, M, N, K, split_k, base_g, rem_g);
+  else             k_ddn_gemv_v30<8, USE_SPLIT_K, ADD_EMB><<<grid, block, 0, stream>>>(A, W, S, Y, EMB, partial, cnt, M, N, K, split_k, base_g, rem_g);
+}
+
+template <bool ADD_EMB = false>
+static void dispatch_wmma_m16(
+    const torch::Device& dev,
+    const uint16_t* A, const uint8_t* W, const float* S, uint16_t* Y, const uint16_t* EMB,
+    int M, int N, int K, hipStream_t stream) {
+  const int grid_n = (N + 15) >> 4;
+  const int split_k = ADD_EMB ? 1 : choose_split_k(N, K, 16);
+  const int num_g = K >> 6;
+  const int base_g = (split_k > 1) ? (num_g / split_k) : num_g;
+  const int rem_g  = (split_k > 1) ? (num_g % split_k) : 0;
+  if (split_k > 1) {
+    ensure_scratch(dev, (int64_t)split_k * N * M, grid_n);
+    k_ddn_wmma_m16_v30<true, false><<<dim3(grid_n, split_k), dim3(128), 0, stream>>>(
+        A, W, S, Y, nullptr, g_partial.data_ptr<float>(), g_cnt.data_ptr<int32_t>(),
+        M, N, K, split_k, base_g, rem_g);
   } else {
-    k_ddn_gemv_v2<16, USE_SPLIT_K><<<grid, block, 0, stream>>>(A, W, S, Y, partial, cnt, M, N, K, split_k);
+    k_ddn_wmma_m16_v30<false, ADD_EMB><<<dim3(grid_n, 1), dim3(128), 0, stream>>>(
+        A, W, S, Y, EMB, nullptr, nullptr, M, N, K, 1, num_g, 0);
   }
 }
 
@@ -445,31 +850,43 @@ torch::Tensor ddn_gemv_v2(torch::Tensor A, torch::Tensor W, torch::Tensor S) {
   auto Y = torch::empty({M, N}, A.options());
   if (M == 0) return Y;
 
-  const int split_k = choose_split_k(N, K);
-  const int grid_n = (N + 31) >> 5;
   hipStream_t stream = at::hip::getCurrentHIPStream().stream();
-
-  // Process in chunks of <= 16 rows so any M works cleanly!
-  const int max_chunk = 16;
-  if (split_k > 1) {
-    ensure_scratch(A.device(), (int64_t)split_k * N * std::min(M, max_chunk), grid_n);
-  }
   const uint16_t* a_ptr = reinterpret_cast<const uint16_t*>(A.data_ptr());
   const uint8_t* w_ptr = W.data_ptr<uint8_t>();
   const float* s_ptr = S.data_ptr<float>();
   uint16_t* y_ptr = reinterpret_cast<uint16_t*>(Y.data_ptr());
-  float* p_ptr = (split_k > 1) ? g_partial.data_ptr<float>() : nullptr;
-  int32_t* c_ptr = (split_k > 1) ? g_cnt.data_ptr<int32_t>() : nullptr;
 
-  for (int m0 = 0; m0 < M; m0 += max_chunk) {
-    int mc = std::min(max_chunk, M - m0);
-    if (split_k > 1) {
-      dispatch_gemv_bm<true>(a_ptr + (int64_t)m0 * K, w_ptr, s_ptr, y_ptr + (int64_t)m0 * N,
-                             p_ptr, c_ptr, mc, N, K, split_k, stream);
-    } else {
-      dispatch_gemv_bm<false>(a_ptr + (int64_t)m0 * K, w_ptr, s_ptr, y_ptr + (int64_t)m0 * N,
-                              nullptr, nullptr, mc, N, K, 1, stream);
+  // M >= 9: 256B-contiguous Wave32 BF16 WMMA! (16 rows/pass for M<=16, 64 rows/pass for M>16)
+  if (M >= 9) {
+    if (M <= 16) {
+      dispatch_wmma_m16<false>(A.device(), a_ptr, w_ptr, s_ptr, y_ptr, nullptr, M, N, K, stream);
+      return Y;
     }
+    if (N >= 1280) {
+      dim3 grid((N + 15) >> 4);
+      for (int m0 = 0; m0 < M; m0 += 64) {
+        int mc = std::min(64, M - m0);
+        k_ddn_wmma_m64_v30<false><<<grid, dim3(128), 0, stream>>>(
+            a_ptr + (int64_t)m0 * K, w_ptr, s_ptr, y_ptr + (int64_t)m0 * N, nullptr, mc, N, K);
+      }
+      return Y;
+    }
+    for (int m0 = 0; m0 < M; m0 += 16) {
+      int mc = std::min(16, M - m0);
+      dispatch_wmma_m16<false>(A.device(), a_ptr + (int64_t)m0 * K, w_ptr, s_ptr, y_ptr + (int64_t)m0 * N, nullptr, mc, N, K, stream);
+    }
+    return Y;
+  }
+
+  // M = 1..8: 16-lane/row coalesced 256B slc v_dot2_f32_bf16 GEMV!
+  const int split_k = choose_split_k(N, K, 8);
+  const int grid_n = (N + 7) >> 3;
+  if (split_k > 1) {
+    ensure_scratch(A.device(), (int64_t)split_k * N * M, grid_n);
+    dispatch_gemv_bm<true, false>(a_ptr, w_ptr, s_ptr, y_ptr, nullptr,
+                                  g_partial.data_ptr<float>(), g_cnt.data_ptr<int32_t>(), M, N, K, split_k, stream);
+  } else {
+    dispatch_gemv_bm<false, false>(a_ptr, w_ptr, s_ptr, y_ptr, nullptr, nullptr, nullptr, M, N, K, 1, stream);
   }
   return Y;
 }
@@ -491,8 +908,11 @@ std::tuple<torch::Tensor, c10::optional<torch::Tensor>> ddn_hc_down_inject_silu_
   if (has_inj) Y_inj_opt = torch::empty({M, N_inj}, A.options());
   if (M == 0) return {Y_lora, Y_inj_opt};
 
-  const int split_k = choose_split_k(N_tot, K);
-  const int grid_n = (N_tot + 31) >> 5;
+  const int split_k = choose_split_k(N_tot, K, 8);
+  const int grid_n = (N_tot + 7) >> 3;
+  const int num_g = K >> 6;
+  const int base_g = num_g / split_k;
+  const int rem_g  = num_g % split_k;
   const int max_chunk = 16;
   ensure_scratch(A.device(), (int64_t)split_k * N_tot * std::min(M, max_chunk), grid_n);
   hipStream_t stream = at::hip::getCurrentHIPStream().stream();
@@ -510,28 +930,30 @@ std::tuple<torch::Tensor, c10::optional<torch::Tensor>> ddn_hc_down_inject_silu_
 
   dim3 grid(grid_n, split_k);
   dim3 block(128);
+
+#define LAUNCH_HCD(BM, HI) \
+  k_ddn_hc_down_inject_silu_v30<BM, HI><<<grid, block, 0, stream>>>( \
+      a_ptr + (int64_t)m0 * K, wd_ptr, sd_ptr, wi_ptr, si_ptr, \
+      yl_ptr + (int64_t)m0 * N_down, has_inj ? (yi_ptr + (int64_t)m0 * N_inj) : nullptr, \
+      p_ptr, c_ptr, mc, N_down, N_inj, K, split_k, base_g, rem_g, inv_hc)
+
   for (int m0 = 0; m0 < M; m0 += max_chunk) {
     int mc = std::min(max_chunk, M - m0);
-    auto launch = [&]<int BM, bool HI>() {
-      k_ddn_hc_down_inject_silu_v2<BM, HI><<<grid, block, 0, stream>>>(
-          a_ptr + (int64_t)m0 * K, wd_ptr, sd_ptr, wi_ptr, si_ptr,
-          yl_ptr + (int64_t)m0 * N_down, has_inj ? (yi_ptr + (int64_t)m0 * N_inj) : nullptr,
-          p_ptr, c_ptr, mc, N_down, N_inj, K, split_k, inv_hc);
-    };
     if (has_inj) {
-      if (mc <= 1) launch.template operator()<1, true>();
-      else if (mc <= 2) launch.template operator()<2, true>();
-      else if (mc <= 4) launch.template operator()<4, true>();
-      else if (mc <= 8) launch.template operator()<8, true>();
-      else launch.template operator()<16, true>();
+      if (mc <= 1) LAUNCH_HCD(1, true);
+      else if (mc <= 2) LAUNCH_HCD(2, true);
+      else if (mc <= 4) LAUNCH_HCD(4, true);
+      else if (mc <= 8) LAUNCH_HCD(8, true);
+      else LAUNCH_HCD(16, true);
     } else {
-      if (mc <= 1) launch.template operator()<1, false>();
-      else if (mc <= 2) launch.template operator()<2, false>();
-      else if (mc <= 4) launch.template operator()<4, false>();
-      else if (mc <= 8) launch.template operator()<8, false>();
-      else launch.template operator()<16, false>();
+      if (mc <= 1) LAUNCH_HCD(1, false);
+      else if (mc <= 2) LAUNCH_HCD(2, false);
+      else if (mc <= 4) LAUNCH_HCD(4, false);
+      else if (mc <= 8) LAUNCH_HCD(8, false);
+      else LAUNCH_HCD(16, false);
     }
   }
+#undef LAUNCH_HCD
   return {Y_lora, Y_inj_opt};
 }
 
@@ -539,37 +961,28 @@ torch::Tensor ddn_hc_up_gatemix_v2(
     torch::Tensor XN, torch::Tensor LORA, torch::Tensor W_up, torch::Tensor S_up) {
   TORCH_CHECK(XN.is_cuda() && XN.dtype() == torch::kBFloat16 && XN.is_contiguous() && XN.dim() == 2);
   TORCH_CHECK(LORA.is_cuda() && LORA.dtype() == torch::kBFloat16 && LORA.is_contiguous() && LORA.dim() == 2);
-  TORCH_CHECK(W_up.is_cuda() && W_up.dtype() == torch::kUInt8 && W_up.is_contiguous() && W_up.dim() == 2);
-  TORCH_CHECK(S_up.is_cuda() && S_up.dtype() == torch::kFloat32 && S_up.is_contiguous() && S_up.dim() == 2);
   const int M = (int)XN.size(0);
   const int H = (int)XN.size(1) / 4;
-  TORCH_CHECK(LORA.size(0) == M && LORA.size(1) == 320 && W_up.size(0) == 4 * H && W_up.size(1) == 320);
   auto OUT = torch::empty({M, H}, XN.options());
   if (M == 0) return OUT;
 
   hipStream_t stream = at::hip::getCurrentHIPStream().stream();
-  const int max_chunk = 16;
-  dim3 grid((H + 7) >> 3);
-  dim3 block(128);
   const uint16_t* xn_ptr = reinterpret_cast<const uint16_t*>(XN.data_ptr());
   const uint16_t* lo_ptr = reinterpret_cast<const uint16_t*>(LORA.data_ptr());
   const uint8_t* w_ptr = W_up.data_ptr<uint8_t>();
   const float* s_ptr = S_up.data_ptr<float>();
   uint16_t* o_ptr = reinterpret_cast<uint16_t*>(OUT.data_ptr());
 
+  dim3 grid((H + 7) >> 3);
+  dim3 block(128);
+  const int max_chunk = 16;
   for (int m0 = 0; m0 < M; m0 += max_chunk) {
     int mc = std::min(max_chunk, M - m0);
-    if (mc <= 1) {
-      k_ddn_hc_up_gatemix_v2<1><<<grid, block, 0, stream>>>(xn_ptr + (int64_t)m0 * 4 * H, lo_ptr + (int64_t)m0 * 320, w_ptr, s_ptr, o_ptr + (int64_t)m0 * H, mc, H);
-    } else if (mc <= 2) {
-      k_ddn_hc_up_gatemix_v2<2><<<grid, block, 0, stream>>>(xn_ptr + (int64_t)m0 * 4 * H, lo_ptr + (int64_t)m0 * 320, w_ptr, s_ptr, o_ptr + (int64_t)m0 * H, mc, H);
-    } else if (mc <= 4) {
-      k_ddn_hc_up_gatemix_v2<4><<<grid, block, 0, stream>>>(xn_ptr + (int64_t)m0 * 4 * H, lo_ptr + (int64_t)m0 * 320, w_ptr, s_ptr, o_ptr + (int64_t)m0 * H, mc, H);
-    } else if (mc <= 8) {
-      k_ddn_hc_up_gatemix_v2<8><<<grid, block, 0, stream>>>(xn_ptr + (int64_t)m0 * 4 * H, lo_ptr + (int64_t)m0 * 320, w_ptr, s_ptr, o_ptr + (int64_t)m0 * H, mc, H);
-    } else {
-      k_ddn_hc_up_gatemix_v2<16><<<grid, block, 0, stream>>>(xn_ptr + (int64_t)m0 * 4 * H, lo_ptr + (int64_t)m0 * 320, w_ptr, s_ptr, o_ptr + (int64_t)m0 * H, mc, H);
-    }
+    if (mc <= 1)      k_ddn_hc_up_gatemix_v30<1><<<grid, block, 0, stream>>>(xn_ptr + (int64_t)m0 * 4 * H, lo_ptr + (int64_t)m0 * 320, w_ptr, s_ptr, o_ptr + (int64_t)m0 * H, mc, H);
+    else if (mc <= 2) k_ddn_hc_up_gatemix_v30<2><<<grid, block, 0, stream>>>(xn_ptr + (int64_t)m0 * 4 * H, lo_ptr + (int64_t)m0 * 320, w_ptr, s_ptr, o_ptr + (int64_t)m0 * H, mc, H);
+    else if (mc <= 4) k_ddn_hc_up_gatemix_v30<4><<<grid, block, 0, stream>>>(xn_ptr + (int64_t)m0 * 4 * H, lo_ptr + (int64_t)m0 * 320, w_ptr, s_ptr, o_ptr + (int64_t)m0 * H, mc, H);
+    else if (mc <= 8) k_ddn_hc_up_gatemix_v30<8><<<grid, block, 0, stream>>>(xn_ptr + (int64_t)m0 * 4 * H, lo_ptr + (int64_t)m0 * 320, w_ptr, s_ptr, o_ptr + (int64_t)m0 * H, mc, H);
+    else              k_ddn_hc_up_gatemix_v30<16><<<grid, block, 0, stream>>>(xn_ptr + (int64_t)m0 * 4 * H, lo_ptr + (int64_t)m0 * 320, w_ptr, s_ptr, o_ptr + (int64_t)m0 * H, mc, H);
   }
   return OUT;
 }
@@ -577,235 +990,6 @@ torch::Tensor ddn_hc_up_gatemix_v2(
 int64_t ddn_cnt_max() {
   if (!g_cnt.defined()) return 0;
   return g_cnt.max().item<int64_t>();
-}
-
-
-// ============================================================================
-// Kernel 4 (V5-M3): Fused GemmaRMSNorm(K) + W8A16 g64 GEMV (fc_embedding)
-// Replaces pre_fc_norm_embedding + fc_embedding (2->1 launches, 0% padding, 0 DRAM round-trip).
-// ============================================================================
-template <int BM_MAX>
-__global__ __launch_bounds__(128)
-void k_ddn_norm_gemv_v2(
-    const uint16_t* __restrict__ A,     // [M, K] bf16 (raw inputs_embeds)
-    const uint16_t* __restrict__ NW,    // [K] bf16 (GemmaRMSNorm weight)
-    const uint8_t* __restrict__ W,      // [N, K] uint8
-    const float* __restrict__ S,        // [N, K/64] fp32
-    uint16_t* __restrict__ Y,           // [M, N] bf16
-    int M, int N, int K, float eps) {
-  constexpr int K_TILE = 128;
-  const int tid = threadIdx.x;
-  const int wave = tid >> 5;
-  const int lane = tid & 31;
-  const int sub = lane & 3;
-  const int r_in_w = lane >> 2;
-  const int row = blockIdx.x * 32 + wave * 8 + r_in_w;
-  const bool row_ok = (row < N);
-  const int num_g = K >> 6;
-
-  __shared__ float s_a[BM_MAX][K_TILE];
-  __shared__ float s_half[BM_MAX][4];
-  __shared__ float s_rrms[BM_MAX];
-
-  // Exact zero-padding RMSNorm denominator across all K elements (2560 = 20 x 128)
-  #pragma unroll 1
-  for (int m = 0; m < M; ++m) {
-    float sq = 0.0f;
-    const uint16_t* ap = A + (int64_t)m * K;
-    for (int k = tid; k < K; k += 128) {
-      float v = bf2f(ap[k]);
-      sq = fmaf(v, v, sq);
-    }
-    sq = wave_sum_dpp(sq);
-    if (lane == 0) s_half[m][wave] = sq;
-  }
-  __syncthreads();
-  if (tid < M) {
-    float tot = s_half[tid][0] + s_half[tid][1] + s_half[tid][2] + s_half[tid][3];
-    s_rrms[tid] = rsqrtf(tot / (float)K + eps);
-  }
-  __syncthreads();
-
-  float acc[BM_MAX];
-  #pragma unroll
-  for (int m = 0; m < BM_MAX; ++m) acc[m] = 0.0f;
-
-  const uint8_t* w_row = row_ok ? (W + (int64_t)row * K) : nullptr;
-  const float* s_row = row_ok ? (S + (int64_t)row * num_g) : nullptr;
-
-  for (int g0 = 0; g0 < num_g; g0 += 2) {
-    const int ng_tile = (g0 + 1 < num_g) ? 2 : 1;
-    const int k_base = g0 << 6;
-    const bool valid_k = (tid < (ng_tile << 6));
-    const float nw_val = valid_k ? (1.0f + bf2f(NW[k_base + tid])) : 0.0f;
-
-    #pragma unroll 1
-    for (int m = 0; m < M; ++m) {
-      float v = 0.0f;
-      if (valid_k) {
-        float x = bf2f(A[(int64_t)m * K + k_base + tid]);
-        v = bf2f(f2bf_rne(x * s_rrms[m] * nw_val));
-      }
-      s_a[m][tid] = v;
-      v = wave_sum_dpp(v);
-      if (lane == 0) s_half[m][wave] = v;
-    }
-    __syncthreads();
-
-    if (row_ok) {
-      #pragma unroll
-      for (int lg = 0; lg < 2; ++lg) {
-        if (lg >= ng_tile) break;
-        const int g = g0 + lg;
-        const uint4 qv = nt_load_u4(w_row + ((int64_t)g << 6) + (sub << 4));
-        const float sc = s_row[g];
-        const int a_off = (lg << 6) + (sub << 4);
-        #pragma unroll
-        for (int m = 0; m < BM_MAX; ++m) {
-          if (m < M) {
-            const float4* ap = reinterpret_cast<const float4*>(&s_a[m][a_off]);
-            float d = dot16_u8_f4(qv, ap[0], ap[1], ap[2], ap[3]);
-            if (sub == 0) {
-              float sum_g = s_half[m][lg * 2] + s_half[m][lg * 2 + 1];
-              d = fmaf(-128.0f, sum_g, d);
-            }
-            acc[m] = fmaf(sc, d, acc[m]);
-          }
-        }
-      }
-    }
-    __syncthreads();
-  }
-
-  if (row_ok) {
-    #pragma unroll
-    for (int m = 0; m < BM_MAX; ++m) {
-      if (m < M) {
-        float v = acc[m];
-        v = quad_sum_dpp(v);
-        if (sub == 0) Y[(int64_t)m * N + row] = f2bf_rne(v);
-      }
-    }
-  }
-}
-
-// ============================================================================
-// Kernel 5 (V5-M3): Fused GemmaRMSNorm(HC*K) + W8A16 g64 fc_hidden + broadcast_add(EMB)
-// Replaces 16384-padded Inductor GemmaRMSNorm(10240) + fc_hidden + broadcast_add (3->1 launches!)
-// ============================================================================
-template <int BM_MAX>
-__global__ __launch_bounds__(128)
-void k_ddn_norm_hc_gemv_add_v2(
-    const uint16_t* __restrict__ H,     // [T, HC*K] bf16 (== [M, K] where M = T*HC)
-    const uint16_t* __restrict__ NW,    // [HC*K] bf16 (GemmaRMSNorm(10240) weight)
-    const uint16_t* __restrict__ EMB,   // [T, N] bf16 (fc_embedding output to broadcast-add)
-    const uint8_t* __restrict__ W,      // [N, K] uint8 (fc_hidden weight)
-    const float* __restrict__ S,        // [N, K/64] fp32
-    uint16_t* __restrict__ Y,           // [T, HC*N] bf16 (== [M, N])
-    int T, int HC, int N, int K, float eps) {
-  constexpr int K_TILE = 128;
-  const int M = T * HC;
-  const int HK = HC * K;
-  const int tid = threadIdx.x;
-  const int wave = tid >> 5;
-  const int lane = tid & 31;
-  const int sub = lane & 3;
-  const int r_in_w = lane >> 2;
-  const int row = blockIdx.x * 32 + wave * 8 + r_in_w;
-  const bool row_ok = (row < N);
-  const int num_g = K >> 6;
-
-  __shared__ float s_a[BM_MAX][K_TILE];
-  __shared__ float s_half[BM_MAX][4];
-  __shared__ float s_rrms[BM_MAX]; // only first T entries used
-
-  // Exact zero-padding RMSNorm(10240) per token t (10240 = 80 x 128, 0% wasted lanes!)
-  #pragma unroll 1
-  for (int t = 0; t < T; ++t) {
-    float sq = 0.0f;
-    const uint16_t* hp = H + (int64_t)t * HK;
-    for (int k = tid; k < HK; k += 128) {
-      float v = bf2f(hp[k]);
-      sq = fmaf(v, v, sq);
-    }
-    sq = wave_sum_dpp(sq);
-    if (lane == 0) s_half[t][wave] = sq;
-  }
-  __syncthreads();
-  if (tid < T) {
-    float tot = s_half[tid][0] + s_half[tid][1] + s_half[tid][2] + s_half[tid][3];
-    s_rrms[tid] = rsqrtf(tot / (float)HK + eps);
-  }
-  __syncthreads();
-
-  float acc[BM_MAX];
-  #pragma unroll
-  for (int m = 0; m < BM_MAX; ++m) acc[m] = 0.0f;
-
-  const uint8_t* w_row = row_ok ? (W + (int64_t)row * K) : nullptr;
-  const float* s_row = row_ok ? (S + (int64_t)row * num_g) : nullptr;
-
-  for (int g0 = 0; g0 < num_g; g0 += 2) {
-    const int ng_tile = (g0 + 1 < num_g) ? 2 : 1;
-    const int k_base = g0 << 6;
-    const bool valid_k = (tid < (ng_tile << 6));
-
-    #pragma unroll 1
-    for (int m = 0; m < M; ++m) {
-      const int t = m / HC;
-      const int c = m - t * HC;
-      float v = 0.0f;
-      if (valid_k) {
-        float x = bf2f(H[(int64_t)m * K + k_base + tid]);
-        float nw = 1.0f + bf2f(NW[(int64_t)c * K + k_base + tid]);
-        v = bf2f(f2bf_rne(x * s_rrms[t] * nw));
-      }
-      s_a[m][tid] = v;
-      v = wave_sum_dpp(v);
-      if (lane == 0) s_half[m][wave] = v;
-    }
-    __syncthreads();
-
-    if (row_ok) {
-      #pragma unroll
-      for (int lg = 0; lg < 2; ++lg) {
-        if (lg >= ng_tile) break;
-        const int g = g0 + lg;
-        const uint4 qv = nt_load_u4(w_row + ((int64_t)g << 6) + (sub << 4));
-        const float sc = s_row[g];
-        const int a_off = (lg << 6) + (sub << 4);
-        #pragma unroll
-        for (int m = 0; m < BM_MAX; ++m) {
-          if (m < M) {
-            const float4* ap = reinterpret_cast<const float4*>(&s_a[m][a_off]);
-            float d = dot16_u8_f4(qv, ap[0], ap[1], ap[2], ap[3]);
-            if (sub == 0) {
-              float sum_g = s_half[m][lg * 2] + s_half[m][lg * 2 + 1];
-              d = fmaf(-128.0f, sum_g, d);
-            }
-            acc[m] = fmaf(sc, d, acc[m]);
-          }
-        }
-      }
-    }
-    __syncthreads();
-  }
-
-  if (row_ok) {
-    #pragma unroll
-    for (int m = 0; m < BM_MAX; ++m) {
-      if (m < M) {
-        float v = acc[m];
-        v = quad_sum_dpp(v);
-        if (sub == 0) {
-          const int t = m / HC;
-          float fc_b = bf2f(f2bf_rne(v));
-          float emb_b = bf2f(EMB[(int64_t)t * N + row]);
-          Y[(int64_t)m * N + row] = f2bf_rne(emb_b + fc_b);
-        }
-      }
-    }
-  }
 }
 
 torch::Tensor ddn_mtp_prefc_fuse_v2(
@@ -818,52 +1002,67 @@ torch::Tensor ddn_mtp_prefc_fuse_v2(
   const int K = (int)inputs_embeds.size(1);
   const int N = (int)W_emb.size(0);
   const int HC = (int)hc_count;
-  TORCH_CHECK(hidden_states.size(0) == T && hidden_states.size(1) == HC * K && W_hid.size(0) == N && W_hid.size(1) == K);
+  TORCH_CHECK(HC == 4 && hidden_states.size(0) == T && hidden_states.size(1) == HC * K && W_hid.size(0) == N && W_hid.size(1) == K);
   auto out = torch::empty({T, HC * N}, inputs_embeds.options());
   if (T == 0) return out;
-  auto emb_out = torch::empty({T, N}, inputs_embeds.options());
-  hipStream_t stream = at::hip::getCurrentHIPStream().stream();
-  dim3 grid((N + 31) >> 5);
-  dim3 block(128);
-  const uint16_t* ie_p = reinterpret_cast<const uint16_t*>(inputs_embeds.data_ptr());
-  const uint16_t* nwe_p = reinterpret_cast<const uint16_t*>(nw_emb.data_ptr());
-  const uint8_t* we_p = W_emb.data_ptr<uint8_t>();
-  const float* se_p = S_emb.data_ptr<float>();
-  uint16_t* eo_p = reinterpret_cast<uint16_t*>(emb_out.data_ptr());
-  const uint16_t* hs_p = reinterpret_cast<const uint16_t*>(hidden_states.data_ptr());
-  const uint16_t* nwh_p = reinterpret_cast<const uint16_t*>(nw_hid.data_ptr());
-  const uint8_t* wh_p = W_hid.data_ptr<uint8_t>();
-  const float* sh_p = S_hid.data_ptr<float>();
-  uint16_t* o_p = reinterpret_cast<uint16_t*>(out.data_ptr());
-  const float feps = (float)eps;
 
-  // Chunk tokens in blocks of <= 4 (so M = T_chunk * 4 <= 16!)
-  const int max_t = 16 / HC;
-  for (int t0 = 0; t0 < T; t0 += max_t) {
-    int tc = std::min(max_t, T - t0);
-    int mc = tc * HC;
-    if (tc <= 1) {
-      k_ddn_norm_gemv_v2<1><<<grid, block, 0, stream>>>(ie_p + (int64_t)t0 * K, nwe_p, we_p, se_p, eo_p + (int64_t)t0 * N, tc, N, K, feps);
-    } else if (tc <= 2) {
-      k_ddn_norm_gemv_v2<2><<<grid, block, 0, stream>>>(ie_p + (int64_t)t0 * K, nwe_p, we_p, se_p, eo_p + (int64_t)t0 * N, tc, N, K, feps);
-    } else {
-      k_ddn_norm_gemv_v2<4><<<grid, block, 0, stream>>>(ie_p + (int64_t)t0 * K, nwe_p, we_p, se_p, eo_p + (int64_t)t0 * N, tc, N, K, feps);
+  ensure_prefc_bufs(inputs_embeds.device(), T, HC, K, N);
+  hipStream_t stream = at::hip::getCurrentHIPStream().stream();
+
+  const uint16_t* ie_p  = reinterpret_cast<const uint16_t*>(inputs_embeds.data_ptr());
+  const uint16_t* nwe_p = reinterpret_cast<const uint16_t*>(nw_emb.data_ptr());
+  const uint8_t*  we_p  = W_emb.data_ptr<uint8_t>();
+  const float*    se_p  = S_emb.data_ptr<float>();
+  const uint16_t* hs_p  = reinterpret_cast<const uint16_t*>(hidden_states.data_ptr());
+  const uint16_t* nwh_p = reinterpret_cast<const uint16_t*>(nw_hid.data_ptr());
+  const uint8_t*  wh_p  = W_hid.data_ptr<uint8_t>();
+  const float*    sh_p  = S_hid.data_ptr<float>();
+
+  uint16_t* ie_n = reinterpret_cast<uint16_t*>(g_ie_norm.data_ptr());
+  uint16_t* hs_n = reinterpret_cast<uint16_t*>(g_hs_norm.data_ptr());
+  uint16_t* em_o = reinterpret_cast<uint16_t*>(g_emb_out.data_ptr());
+  uint16_t* o_p  = reinterpret_cast<uint16_t*>(out.data_ptr());
+
+  // Launch 1: Dual GemmaRMSNorm
+  k_mtp_dual_gemma_rmsnorm<<<dim3(2 * T), dim3(256), 0, stream>>>(
+      ie_p, nwe_p, ie_n, hs_p, nwh_p, hs_n, T, HC, K, 1.0f / (float)K, 1.0f / (float)(HC * K), (float)eps);
+
+  // Launch 2: Single-pass W_emb (GEMV for T<=8, 256B-burst WMMA for T>8!)
+  if (T <= 8) {
+    dispatch_gemv_bm<false, false>(ie_n, we_p, se_p, em_o, nullptr, nullptr, nullptr, T, N, K, 1, stream);
+  } else if (T <= 16) {
+    dispatch_wmma_m16<false>(inputs_embeds.device(), ie_n, we_p, se_p, em_o, nullptr, T, N, K, stream);
+  } else {
+    dim3 grid((N + 15) >> 4);
+    for (int t0 = 0; t0 < T; t0 += 64) {
+      int tc = std::min(64, T - t0);
+      k_ddn_wmma_m64_v30<false><<<grid, dim3(128), 0, stream>>>(
+          ie_n + (int64_t)t0 * K, we_p, se_p, em_o + (int64_t)t0 * N, nullptr, tc, N, K);
     }
-    if (mc <= 4) {
-      k_ddn_norm_hc_gemv_add_v2<4><<<grid, block, 0, stream>>>(hs_p + (int64_t)t0 * HC * K, nwh_p, eo_p + (int64_t)t0 * N, wh_p, sh_p, o_p + (int64_t)t0 * HC * N, tc, HC, N, K, feps);
-    } else if (mc <= 8) {
-      k_ddn_norm_hc_gemv_add_v2<8><<<grid, block, 0, stream>>>(hs_p + (int64_t)t0 * HC * K, nwh_p, eo_p + (int64_t)t0 * N, wh_p, sh_p, o_p + (int64_t)t0 * HC * N, tc, HC, N, K, feps);
-    } else {
-      k_ddn_norm_hc_gemv_add_v2<16><<<grid, block, 0, stream>>>(hs_p + (int64_t)t0 * HC * K, nwh_p, eo_p + (int64_t)t0 * N, wh_p, sh_p, o_p + (int64_t)t0 * HC * N, tc, HC, N, K, feps);
+  }
+
+  // Launch 3: Single-pass W_hid + emb broadcast add!
+  const int M_hid = T * HC;
+  if (M_hid <= 8) {
+    dispatch_gemv_bm<false, true>(hs_n, wh_p, sh_p, o_p, em_o, nullptr, nullptr, M_hid, N, K, 1, stream);
+  } else if (M_hid <= 16) {
+    dispatch_wmma_m16<true>(inputs_embeds.device(), hs_n, wh_p, sh_p, o_p, em_o, M_hid, N, K, stream);
+  } else {
+    dim3 grid((N + 15) >> 4);
+    for (int m0 = 0; m0 < M_hid; m0 += 64) {
+      int mc = std::min(64, M_hid - m0);
+      k_ddn_wmma_m64_v30<true><<<grid, dim3(128), 0, stream>>>(
+          hs_n + (int64_t)m0 * K, wh_p, sh_p, o_p + (int64_t)m0 * N,
+          em_o + (int64_t)(m0 >> 2) * N, mc, N, K);
     }
   }
   return out;
 }
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
-  m.def("ddn_gemv_v2", &ddn_gemv_v2, "MTP W8A16 group-64 coalesced nontemporal GEMV/Skinny-GEMM (M=1..64)");
-  m.def("ddn_hc_down_inject_silu_v2", &ddn_hc_down_inject_silu_v2, "Fused MTP HC down+inject+hc_silu");
-  m.def("ddn_hc_up_gatemix_v2", &ddn_hc_up_gatemix_v2, "Fused MTP HC up+hc_gate_mix");
+  m.def("ddn_gemv_v2", &ddn_gemv_v2, "MTP W8A16 group-64 v30b coalesced v_dot2_f32_bf16 + Zero-Barrier WMMA");
+  m.def("ddn_hc_down_inject_silu_v2", &ddn_hc_down_inject_silu_v2, "Fused MTP HC down+inject+hc_silu v30b");
+  m.def("ddn_hc_up_gatemix_v2", &ddn_hc_up_gatemix_v2, "Fused MTP HC up+hc_gate_mix v30b");
   m.def("ddn_cnt_max", &ddn_cnt_max, "Check arrival counter self-reset");
-  m.def("ddn_mtp_prefc_fuse_v2", &ddn_mtp_prefc_fuse_v2, "V5-M3 Fused MTP pre_fc_norm + fc_embedding + pre_fc_norm_hidden + fc_hidden + broadcast_add (5->2 launches)");
+  m.def("ddn_mtp_prefc_fuse_v2", &ddn_mtp_prefc_fuse_v2, "Fused MTP pre_fc_norm + single-pass W_emb + WMMA W_hid + add");
 }

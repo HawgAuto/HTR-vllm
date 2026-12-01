@@ -231,8 +231,9 @@ def qsa_main_prepare(
         return q_out
     assert qkv.dtype == torch.bfloat16 and qkv.is_contiguous()
     assert qkv.shape[1] == 2 * (num_q_heads + num_kv_heads) * head_dim
-    assert kv_cache_t.dtype == torch.bfloat16
-    assert kv_cache_t.shape[2] == num_kv_heads and kv_cache_t.shape[3] == 2 * head_dim
+    assert kv_cache_t.dtype in (torch.bfloat16, torch.int8)
+    _exp_kv_w = 2 * (head_dim + 4) if kv_cache_t.dtype == torch.int8 else 2 * head_dim
+    assert kv_cache_t.shape[2] == num_kv_heads and kv_cache_t.shape[3] == _exp_kv_w
     assert kv_cache_t.stride(-1) == 1
     table_free = cos_sin_cache is None
     if table_free:
@@ -257,6 +258,7 @@ def qsa_main_prepare(
         pos_stride_axis, pos_stride_token = 0, positions.stride(0)
     section = mrope_section if (is_2d and mrope_section) else (0, 0, 0)
     aot = _get_qsa_main_prep_aot()
+    _tf_mode = 0 if not table_free else (2 if inv_freq.dtype == torch.float64 else 1)
     if (
         aot
         and head_dim == 256
@@ -265,14 +267,16 @@ def qsa_main_prepare(
         and slot_mapping.dtype == torch.int64
         and q_norm_weight.dtype == torch.bfloat16
         and k_norm_weight.dtype == torch.bfloat16
-        and (not table_free or inv_freq.dtype == torch.float32)
+        and (not table_free or inv_freq.dtype in (torch.float32, torch.float64))
+        and kv_cache_t.dtype in (torch.bfloat16, torch.int8)
     ):
         import ctypes as _ct
         _hm, _m = aot
         I32, I64, F32 = _ct.c_int32, _ct.c_int64, _ct.c_float
         total_rows = num_tokens * (num_q_heads + num_kv_heads)
+        _fn_name = "qsa_main_prepare_kv8_d256_rot64" if kv_cache_t.dtype == torch.int8 else "qsa_main_prepare_d256_rot64"
         _m.launch(
-            "qsa_main_prepare_d256_rot64",
+            _fn_name,
             ((total_rows + 3) // 4, 1, 1),
             (128, 1, 1),
             [
@@ -284,7 +288,7 @@ def qsa_main_prepare(
                 _hm.ptr(slot_mapping),
                 I32(num_tokens), I32(num_q_heads), I32(num_kv_heads),
                 I32(cs_stride), I32(kv_cache_t.shape[1]),
-                I32(int(is_2d)), I32(int(section[1])), I32(int(section[2])), I32(int(table_free)),
+                I32(int(is_2d)), I32(int(section[1])), I32(int(section[2])), I32(int(_tf_mode)),
             ],
         )
         return q_out

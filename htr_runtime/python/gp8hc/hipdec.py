@@ -18,7 +18,7 @@ PENABLED = os.environ.get('GP8HC_HIPP', '0') == '1'
 PMIN = int(os.environ.get('GP8HC_HIPP_MIN', '256'))
 PMAX = 12288
 # [[lo, hi, RG, KS], ...] for dn5q; default = the image HCV3 table, (4,4) below 1200
-PTAB = json.loads(os.environ.get('GP8HC_HIPP_TABLE', '[[256,1200,4,4],[1200,1800,4,4],[1800,2900,8,2],[2900,3850,4,4],[3850,5200,8,1],'
+PTAB = json.loads(os.environ.get('GP8HC_HIPP_TABLE', '[[256,1200,4,4],[1200,1800,4,4],[1800,2900,8,2],[2900,3850,8,2],[3850,5200,8,1],'
                                                      '[5200,7168,4,2],[7168,12289,8,2]]'))
 PLYB = int(os.environ.get('GP8HC_HIPP_LYB', '0'))
 PUP = json.loads(os.environ.get('GP8HC_HIPP_UP', '[8,0]'))  # ugmqq MW, RF
@@ -68,13 +68,39 @@ def _hip2():
 
 def _hipp():
     if _pmod[0] is None:
-        sys.path.insert(0, _PBUILD)
-        import hiphcp
-        _pmod[0] = hiphcp
-        print('GP8HC_HIPP_LOAD ' + json.dumps(dict(build=json.load(open(os.path.join(_PBUILD, 'BUILD.json'))), pmin=PMIN, table=PTAB,
-                                                   lyb=PLYB, up=PUP)), flush=True)
+        _so = os.environ.get('HTR_HIPHCP_SO', '')
+        if _so and os.path.isfile(_so):
+            import importlib.util
+            spec = importlib.util.spec_from_file_location('hiphcp', _so)
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            _pmod[0] = mod
+            print('GP8HC_HIPP_LOAD ' + json.dumps(dict(so=_so, pmin=PMIN, table=PTAB, lyb=PLYB, up=PUP)), flush=True)
+        else:
+            sys.path.insert(0, _PBUILD)
+            import hiphcp
+            _pmod[0] = hiphcp
+            print('GP8HC_HIPP_LOAD ' + json.dumps(dict(build=json.load(open(os.path.join(_PBUILD, 'BUILD.json'))), pmin=PMIN, table=PTAB,
+                                                       lyb=PLYB, up=PUP)), flush=True)
     return _pmod[0]
 
+
+
+def _get_part_cnt(nb, dev, need_part):
+    entry = nb._DUMMY.get(dev)
+    if entry is None or entry[0].numel() < need_part:
+        cnt = entry[1] if entry is not None else torch.zeros(4096, dtype=torch.int32, device=dev)
+        nb._DUMMY[dev] = (torch.empty(need_part, dtype=torch.float32, device=dev), cnt)
+    return nb._DUMMY[dev]
+
+
+def clear_prefill_scratch():
+    try:
+        import direct_nb1 as nb
+        if hasattr(nb, '_DUMMY') and isinstance(nb._DUMMY, dict):
+            nb._DUMMY.clear()
+    except Exception:
+        pass
 
 def _pcfg(M):
     for lo, hi, rg, ks in PTAB:
@@ -174,11 +200,8 @@ def install():
             hp = _hipp()
             H = K // hc; R = mod.lora_rank; dev = hidden.device
             out, xb = nb._hv().combine_norm_pack(hidden, blk, inj, norm_w, eps, hc, ly=1)
-            if dev not in nb._DUMMY:
-                nb._DUMMY[dev] = (torch.empty(nb.HCV3_MAX_KS * nb.HCV3_MAX_M * 336, dtype=torch.float32, device=dev),
-                                  torch.zeros(4096, dtype=torch.int32, device=dev))
-            part, cnt = nb._DUMMY[dev]
             RG, KS = 4, 4
+            part, cnt = _get_part_cnt(nb, dev, KS * M * 336)
             q, z = (dn.gp8_qweight, dn.gp8_sz)
             lora = torch.empty((M, R), dtype=torch.bfloat16, device=dev)
             injb = torch.empty((M, 336), dtype=torch.bfloat16, device=dev)
@@ -194,11 +217,8 @@ def install():
         hp = _hipp()
         H = K // hc; R = mod.lora_rank; dev = hidden.device
         out, xb = nb._hv().combine_norm_pack(hidden, blk, inj, norm_w, eps, hc, ly=1)
-        if dev not in nb._DUMMY:  # shared with the BF16 HCV3 route: fp32 split-K partials + self-resetting counters
-            nb._DUMMY[dev] = (torch.empty(nb.HCV3_MAX_KS * nb.HCV3_MAX_M * 336, dtype=torch.float32, device=dev),
-                              torch.zeros(4096, dtype=torch.int32, device=dev))
-        part, cnt = nb._DUMMY[dev]
         RG, KS = _pcfg(M)
+        part, cnt = _get_part_cnt(nb, dev, KS * M * 336)
         if PLYB == 1:
             if layer_id not in _rep:
                 _rep[layer_id] = hp.repack_dn(dn.gp8_qweight, dn.gp8_sz)

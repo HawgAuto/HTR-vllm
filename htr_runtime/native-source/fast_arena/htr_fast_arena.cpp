@@ -123,7 +123,8 @@ bool load_layer_fast(
     torch::Tensor qoff,
     torch::Tensor scales,
     torch::Tensor sv,
-    torch::Tensor su) {
+    torch::Tensor su,
+    int spad_dn = -1) {
   if (fds.size() != 32 || offsets.size() != 32 || sizes.size() != 32 || e_bases.size() != 32) {
     return false;
   }
@@ -181,7 +182,8 @@ bool load_layer_fast(
       // gate: (40, 160*8K + spad), up: (40, 160*8K + spad), down: (160, 40*8K + spad)
       copy_qweight_padded(qw_ptr + qoff_ptr[e * 3 + 0], buf.data() + data_off[base + 0], 40, 160 * 8 * K, spad);
       copy_qweight_padded(qw_ptr + qoff_ptr[e * 3 + 1], buf.data() + data_off[base + 4], 40, 160 * 8 * K, spad);
-      copy_qweight_padded(qw_ptr + qoff_ptr[e * 3 + 2], buf.data() + data_off[base + 8], 160, 40 * 8 * K, spad);
+      const int eff_spad_dn = (spad_dn >= 0) ? spad_dn : spad;
+      copy_qweight_padded(qw_ptr + qoff_ptr[e * 3 + 2], buf.data() + data_off[base + 8], 160, 40 * 8 * K, eff_spad_dn);
 
       uint8_t* sb = sc_ptr + (size_t)e * SC_ES * 2;
       std::memcpy(sb,                 buf.data() + data_off[base + 1], I * 2);
@@ -202,5 +204,8 @@ bool load_layer_fast(
 }
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
-  m.def("load_layer_fast", &load_layer_fast, "Zero-pickle GIL-free HTR MoE arena loader");
+  m.def("load_layer_fast", &load_layer_fast, "Zero-pickle GIL-free HTR MoE arena loader",
+        py::arg("fds"), py::arg("offsets"), py::arg("sizes"), py::arg("e_bases"),
+        py::arg("K"), py::arg("spad"), py::arg("qw"), py::arg("qoff"),
+        py::arg("scales"), py::arg("sv"), py::arg("su"), py::arg("spad_dn") = -1);
 }

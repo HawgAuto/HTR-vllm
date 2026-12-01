@@ -79,12 +79,12 @@ extern "C" __global__ void __launch_bounds__(256) gdn_post_conv_bf16_d128(
     if (apply_l2) {
       float q0 = bf16_lo(qv[0]), q1 = bf16_hi(qv[0]), q2 = bf16_lo(qv[1]), q3 = bf16_hi(qv[1]);
       float qsq = warp_sum32(dot2_bf16(qv[1], qv[1], dot2_bf16(qv[0], qv[0], 0.0f)));
-      float qinv = rsqrtf(qsq + l2norm_eps);
+      float qinv = __builtin_amdgcn_rsqf(qsq + l2norm_eps);
       qv = pack4_bf16(q0 * qinv, q1 * qinv, q2 * qinv, q3 * qinv);
 
       float k0 = bf16_lo(kv[0]), k1 = bf16_hi(kv[0]), k2 = bf16_lo(kv[1]), k3 = bf16_hi(kv[1]);
       float ksq = warp_sum32(dot2_bf16(kv[1], kv[1], dot2_bf16(kv[0], kv[0], 0.0f)));
-      float kinv = rsqrtf(ksq + l2norm_eps);
+      float kinv = __builtin_amdgcn_rsqf(ksq + l2norm_eps);
       kv = pack4_bf16(k0 * kinv, k1 * kinv, k2 * kinv, k3 * kinv);
     }
     *(u32x2*)(q_row + h * 128 + d4) = qv;
@@ -110,7 +110,7 @@ extern "C" __global__ void __launch_bounds__(256) gdn_post_conv_bf16_d128(
     float sp = (x > 20.0f) ? x : ((x > 0.0f) ? (x + logf(1.0f + expf(-x))) : logf(1.0f + expf(x)));
     float gv = -expf(alog) * sp;
     if (out_g_exp) gv = expf(gv);
-    float betav = 1.0f / (1.0f + expf(-bv));
+    float betav = __builtin_amdgcn_rcpf(1.0f + __expf(-bv));
     int64_t out_idx = (int64_t)t * HV + hv;
     g_ptr[out_idx] = gv;
     beta_ptr[out_idx] = betav;

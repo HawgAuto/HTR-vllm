@@ -136,6 +136,7 @@ def chunk_gated_delta_rule_fwd(
     chunk_indices: torch.Tensor | None = None,
     chunk_offsets: torch.Tensor | None = None,
     core_attn_out: torch.Tensor | None = None,
+    fused_norm_gate: tuple | None = None,
 ):
     _wy_aot = _get_gdn_wy_aot()
     if (
@@ -300,20 +301,54 @@ def chunk_gated_delta_rule_fwd(
         _cu = cu_seqlens.to(torch.int32).contiguous()
         _cidx = (chunk_indices if chunk_indices is not None else _prep_cidx(_cu, 64)).to(torch.int32).contiguous()
         o = core_attn_out.view(v_new.shape) if core_attn_out is not None else torch.empty_like(v_new)
+        _use_fng = False
+        if fused_norm_gate is not None:
+            _og, _nw, _neps, _asig, _fdone = fused_norm_gate
+            if (
+                _og is not None and _nw is not None
+                and _og.ndim == 3 and _og.shape[0] == v_new.shape[1]
+                and _og.shape[1] == _H and _og.shape[2] == 128
+                and _og.dtype == torch.bfloat16 and _og.stride(-1) == 1
+                and (_og.data_ptr() & 15) == 0
+                and (_og.stride(0) & 7) == 0 and (_og.stride(1) & 7) == 0
+                and _nw.is_contiguous() and _nw.numel() == 128
+                and _nw.dtype in (torch.bfloat16, torch.float32)
+            ):
+                _use_fng = True
         with torch.cuda.device(q.device):
-            _m.launch(
-                "gdn_chunk_o_bf16",
-                (_H, int(_cidx.shape[0]), 1),
-                (256, 1, 1),
-                [
-                    _hm.ptr(q), _hm.ptr(k), _hm.ptr(v_new), _hm.ptr(h), _hm.ptr(g), _hm.ptr(o),
-                    _hm.ptr(_cidx), _hm.ptr(_cu),
-                    I64(q.stride(1)), I64(q.stride(2)), I64(k.stride(1)), I64(k.stride(2)),
-                    I64(v_new.stride(1)), I64(v_new.stride(2)), I64(h.stride(1)), I64(h.stride(2)), I64(h.stride(3)),
-                    I64(g.stride(1)), I64(g.stride(2)), I64(o.stride(-3)), I64(o.stride(-2)),
-                    F32(float(scale)), I32(_H), I32(_H // _Hg),
-                ],
-            )
+            if _use_fng:
+                _m.launch(
+                    "gdn_chunk_o_norm_gate_bf16",
+                    (_H, int(_cidx.shape[0]), 1),
+                    (256, 1, 1),
+                    [
+                        _hm.ptr(q), _hm.ptr(k), _hm.ptr(v_new), _hm.ptr(h), _hm.ptr(g), _hm.ptr(o),
+                        _hm.ptr(_cidx), _hm.ptr(_cu),
+                        I64(q.stride(1)), I64(q.stride(2)), I64(k.stride(1)), I64(k.stride(2)),
+                        I64(v_new.stride(1)), I64(v_new.stride(2)), I64(h.stride(1)), I64(h.stride(2)), I64(h.stride(3)),
+                        I64(g.stride(1)), I64(g.stride(2)), I64(o.stride(-3)), I64(o.stride(-2)),
+                        F32(float(scale)), I32(_H), I32(_H // _Hg),
+                        _hm.ptr(_og), I64(_og.stride(0)), I64(_og.stride(1)),
+                        _hm.ptr(_nw), F32(float(_neps)),
+                        I32(1 if _nw.dtype == torch.float32 else 0),
+                        I32(1 if _asig else 0),
+                    ],
+                )
+                _fdone[0] = True
+            else:
+                _m.launch(
+                    "gdn_chunk_o_bf16",
+                    (_H, int(_cidx.shape[0]), 1),
+                    (256, 1, 1),
+                    [
+                        _hm.ptr(q), _hm.ptr(k), _hm.ptr(v_new), _hm.ptr(h), _hm.ptr(g), _hm.ptr(o),
+                        _hm.ptr(_cidx), _hm.ptr(_cu),
+                        I64(q.stride(1)), I64(q.stride(2)), I64(k.stride(1)), I64(k.stride(2)),
+                        I64(v_new.stride(1)), I64(v_new.stride(2)), I64(h.stride(1)), I64(h.stride(2)), I64(h.stride(3)),
+                        I64(g.stride(1)), I64(g.stride(2)), I64(o.stride(-3)), I64(o.stride(-2)),
+                        F32(float(scale)), I32(_H), I32(_H // _Hg),
+                    ],
+                )
     else:
         o = chunk_fwd_o(
             q=q,
@@ -351,6 +386,7 @@ class ChunkGatedDeltaRuleFunction(torch.autograd.Function):
         chunk_offsets: torch.Tensor | None = None,
         use_qk_l2norm_in_kernel: bool = False,
         core_attn_out: torch.Tensor | None = None,
+        fused_norm_gate: tuple | None = None,
     ):
         if use_qk_l2norm_in_kernel:
             q = l2norm_fwd(q)
@@ -369,6 +405,7 @@ class ChunkGatedDeltaRuleFunction(torch.autograd.Function):
             chunk_indices=chunk_indices,
             chunk_offsets=chunk_offsets,
             core_attn_out=core_attn_out,
+            fused_norm_gate=fused_norm_gate,
         )
         ctx.scale = scale
         ctx.use_qk_l2norm_in_kernel = use_qk_l2norm_in_kernel
@@ -395,6 +432,7 @@ def chunk_gated_delta_rule(
     chunk_offsets: torch.Tensor | None = None,
     use_qk_l2norm_in_kernel: bool = False,
     core_attn_out: torch.Tensor | None = None,
+    fused_norm_gate: tuple | None = None,
 ):
     r"""
     Args:
@@ -487,5 +525,6 @@ def chunk_gated_delta_rule(
         chunk_offsets,
         use_qk_l2norm_in_kernel,
         core_attn_out,
+        fused_norm_gate,
     )
     return o, final_state

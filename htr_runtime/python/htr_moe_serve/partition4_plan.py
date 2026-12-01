@@ -54,8 +54,9 @@ def apply_plan(R,ar,x,w,plan,trace=False):
     ge,gr,gn,slot,ng=plan;sp=R.spadk(ar);kf=ar['_kf'];m=4
     E.moe_gemv(0,kf,m,ar['qw'],ar['qoff'],ar['kexp'],ar['scales'],ar['su'],ar['sv'],ge,gr,gn,x,
         s['part'],s['cnt_gu'],s['gu'],R.BPS_GU,R.cbscale(),*sp,R.FENCE_RA)
+    sp_dn=R.spadk_dn(ar)
     y=E.moe_gemv_dn_fused(kf,m,ar['qw'],ar['qoff'],ar['kexp'],ar['scales'],ar['su'],ar['sv'],ge,gr,gn,
-        s['gu'],s['part'],s['cnt_dn'],s['dn'],R.BPS_DN,R.cbscale(),*sp,R.FENCE_RA,slot,w,ng,s['cnt_c2'])
+        s['gu'],s['part'],s['cnt_dn'],s['dn'],R.BPS_DN,R.cbscale(),*sp_dn,R.FENCE_RA,slot,w,ng,s['cnt_c2'])
     return (y,plan,s) if trace else y
 
 

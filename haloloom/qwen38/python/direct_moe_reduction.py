@@ -109,10 +109,31 @@ def fold_reduce(ctx,a,b,weights,ids,mask_padding,s,g):
             raise RuntimeError('DIRECT_MOE_SHARED_FOLD selfcheck: folded reduce != eager scale+add')
     ctx['folded']=True
     return y
+_BF16_GATE_ADD_FN = None
+def _get_bf16_gate_add_fn():
+    global _BF16_GATE_ADD_FN
+    if _BF16_GATE_ADD_FN is None:
+        try:
+            from vllm.models.qwen4_exp.amd.low_latency_gemm import _bf16_gemv_ext
+            ext = _bf16_gemv_ext()
+            _BF16_GATE_ADD_FN = getattr(ext, 'bf16_gate_fma_add_inplace', False)
+        except Exception:
+            _BF16_GATE_ADD_FN = False
+    return _BF16_GATE_ADD_FN or None
+
 def fold_finish(s,f,ctx):
     if s is None or ctx['folded']:
         return (s,f)
     g=ctx['gate']
+    if (g is not None and isinstance(f,torch.Tensor) and f.is_cuda and s.is_cuda and g.is_cuda
+            and f.dtype==torch.bfloat16 and s.dtype==torch.bfloat16 and g.dtype==torch.bfloat16
+            and f.ndim==2 and s.shape==f.shape and (f.shape[1]&7)==0
+            and f.is_contiguous() and s.is_contiguous() and g.is_contiguous()
+            and g.numel()==f.shape[0]):
+        fn = _get_bf16_gate_add_fn()
+        if fn is not None:
+            fn(g, s, f)
+            return (s, f)
     s2=(g*s) if g is not None else s
     if not isinstance(f,torch.Tensor) or f.shape!=s2.shape or f.dtype!=s2.dtype:
         raise RuntimeError('DIRECT_MOE_SHARED_FOLD: cannot add shared output eagerly (unexpected fused output type/shape)')

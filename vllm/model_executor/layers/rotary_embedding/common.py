@@ -124,7 +124,8 @@ class ApplyRotaryEmb(CustomOp):
         self.enable_fp32_compute = enable_fp32_compute
 
         self.apply_rotary_emb_flash_attn = None
-        if not current_platform.is_cpu():
+        import os as _re_os
+        if not current_platform.is_cpu() and _re_os.environ.get("VLLM_ROCM_USE_AITER") != "0":
             with suppress(ModuleNotFoundError):
                 self.apply_rotary_emb_flash_attn = import_module(
                     "flash_attn.ops.triton.rotary"

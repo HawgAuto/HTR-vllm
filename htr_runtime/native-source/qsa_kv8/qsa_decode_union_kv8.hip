@@ -33,6 +33,19 @@
 //    p converted to bf16 with RNE.
 //  * out = norm > 0 ? acc / max(norm, 1e-20) : 0  (IEEE division, correctly rounded), bf16 RNE.
 #include <hip/hip_runtime.h>
+__device__ __forceinline__ float rcpf_nr_du(float x) {
+  float r = __builtin_amdgcn_rcpf(x);
+  return r * __builtin_fmaf(-x, r, 2.0f);
+}
+__device__ __forceinline__ int div_pos_exact(int num, int den, float inv_den) {
+  int q = (int)((float)num * inv_den);
+  if (q * den > num) --q;
+  if ((q + 1) * den <= num) ++q;
+  return q;
+}
+__device__ __forceinline__ void du_lds_barrier() {
+  asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
+}
 #include <stdint.h>
 
 typedef __bf16 bf16x16 __attribute__((ext_vector_type(16)));
@@ -288,6 +301,7 @@ extern "C" __global__ void __launch_bounds__(NTHR) __attribute__((amdgpu_waves_p
     __syncthreads();
   };
 
+  const float inv_page = rcpf_nr_du((float)PAGE);
   const int split_id = blockIdx.z;
   const int nsplits = gridDim.z;
   int step_i = 0;
@@ -304,7 +318,7 @@ extern "C" __global__ void __launch_bounds__(NTHR) __attribute__((amdgpu_waves_p
         const int logical = IDX[(int64_t)gr * SIDX + col];
         const int req = T2R[gr];
         bool valid = req >= 0 && req < NREQ && logical >= 0;
-        const int pg = valid ? logical / PAGE : 0;
+        const int pg = valid ? div_pos_exact(logical, PAGE, inv_page) : 0;
         const int off = valid ? logical - pg * PAGE : 0;
         valid = valid && pg < TW;
         const int physical = valid ? TAB[(int64_t)req * STAB + pg] : -1;
@@ -374,16 +388,16 @@ extern "C" __global__ void __launch_bounds__(NTHR) __attribute__((amdgpu_waves_p
     if (active) {
       uint16_t* op = O + (int64_t)grow * SO0 + (int64_t)head * SO1;
       const uint16_t* gp = (GATE != nullptr) ? (GATE + (int64_t)grow * SG0 + (int64_t)head * SG1) : nullptr;
-      const float den = fmaxf(norm, 1.0e-20f);
+      const float inv_den = (norm > 0.0f) ? rcpf_nr_du(fmaxf(norm, 1.0e-20f)) : 0.0f;
 #pragma unroll
       for (int t = 0; t < 4; ++t) {
 #pragma unroll
         for (int e = 0; e < 8; ++e) {
           const int d = (dq * 4 + t) * 16 + 2 * e + hb;
-          float val = norm > 0.0f ? acc[t][e] / den : 0.0f;
+          float val = acc[t][e] * inv_den;
           if (gp != nullptr) {
             const float gv = __builtin_bit_cast(float, ((uint32_t)gp[d]) << 16);
-            val *= 1.0f / (1.0f + __expf(-gv));
+            val *= rcpf_nr_du(1.0f + __expf(-gv));
           }
           op[d] = (uint16_t)bf16_rne(val);
         }
@@ -397,12 +411,13 @@ extern "C" __global__ void __launch_bounds__(NTHR) __attribute__((amdgpu_waves_p
   if (active) {
     float* po = PART_O + (split_base + rr) * HD;
     const float den = fmaxf(norm, 1.0e-20f);
+    const float inv_den = (norm > 0.0f) ? rcpf_nr_du(den) : 0.0f;
 #pragma unroll
     for (int t = 0; t < 4; ++t) {
 #pragma unroll
       for (int e = 0; e < 8; ++e) {
         const int d = (dq * 4 + t) * 16 + 2 * e + hb;
-        po[d] = norm > 0.0f ? acc[t][e] / den : 0.0f;
+        po[d] = acc[t][e] * inv_den;
       }
     }
     if (dq == 0 && hb == 0) {
@@ -452,7 +467,7 @@ extern "C" __global__ void __launch_bounds__(NTHR) __attribute__((amdgpu_waves_p
     }
     uint16_t* op = O + (int64_t)grow * SO0 + (int64_t)head * SO1;
     const uint16_t* gp = (GATE != nullptr) ? (GATE + (int64_t)grow * SG0 + (int64_t)head * SG1) : nullptr;
-    const float inv_w = (wsum > 0.0f) ? (1.0f / wsum) : 0.0f;
+    const float inv_w = (wsum > 0.0f) ? rcpf_nr_du(wsum) : 0.0f;
 #pragma unroll
     for (int t = 0; t < 4; ++t) {
 #pragma unroll
@@ -461,7 +476,7 @@ extern "C" __global__ void __launch_bounds__(NTHR) __attribute__((amdgpu_waves_p
         float val = out_v[t * 8 + e] * inv_w;
         if (gp != nullptr) {
           const float gv = __builtin_bit_cast(float, ((uint32_t)gp[d]) << 16);
-          val *= 1.0f / (1.0f + __expf(-gv));
+          val *= rcpf_nr_du(1.0f + __expf(-gv));
         }
         op[d] = (uint16_t)bf16_rne(val);
       }

@@ -1,12 +1,22 @@
-// htr_bf16_gemv.hip — Wave 7 RDNA 3.5 (gfx1151) upgraded small-N BF16 GEMV & fused shared_expert_gate!
+// htr_bf16_gemv.hip — v0.3.0 RDNA 3.5 (gfx1151) Wave32 V_DUAL_DOT2ACC_F32_BF16 small-N BF16 GEMV
+// + fused shared_expert_gate scale & fused in-place gate_add (routed += bf16(sigmoid(x @ w) * shared))!
 // - Hidden V_DUAL_DOT2ACC_F32_BF16 (VOPD Opcode 13): 4 BF16 FMAs / 8 FLOPs per lane per cycle for paired rows
-// - Native v_dot2_f32_bf16 for M=1 / odd tail rows (replaces 24 scalar ops with 4 dot2 ops)
-// - 128-bit u32x4 vectorized in-place gate_scale + single-cycle v_perm_b32 packed BF16x2 RNE conversion
+// - Native v_dot2_f32_bf16 for M=1 / odd tail rows
+// - 128-bit u32x4 vectorized in-place gate_scale / gate_add + v_perm_b32 packed BF16x2 RNE conversion
+// - NaN-safe clamped fast_sigmoid ([-80, 80] + rcpf NR), 0 v_div_*, 0 spills, 0 scratch, Wave32
 #include <torch/extension.h>
 #include <ATen/hip/HIPContext.h>
 #include <hip/hip_runtime.h>
 #include <stdint.h>
 
+__device__ __forceinline__ float rcpf_nr_bfg(float d) {
+  float r = __builtin_amdgcn_rcpf(d);
+  return r * __builtin_fmaf(-d, r, 2.0f);
+}
+__device__ __forceinline__ float fast_sigmoid_bfg(float x) {
+  float neg = fminf(fmaxf(-x, -80.0f), 80.0f);
+  return rcpf_nr_bfg(1.0f + __expf(neg));
+}
 typedef uint32_t u32x4 __attribute__((ext_vector_type(4)));
 typedef __bf16 bf16x2 __attribute__((ext_vector_type(2)));
 
@@ -24,6 +34,9 @@ __device__ __forceinline__ uint16_t f_to_bf16_rne(float f) {
   if (f != f) return 0x7fffu;
   u += 0x7FFFu + ((u >> 16) & 1u);
   return (uint16_t)(u >> 16);
+}
+__device__ __forceinline__ float f_round_bf16(float f) {
+  return bf16_to_f(f_to_bf16_rne(f));
 }
 __device__ __forceinline__ uint32_t f32x2_to_bf16x2_rne(float a, float b) {
   uint32_t ua = __float_as_uint(a);
@@ -46,8 +59,6 @@ __device__ __forceinline__ float dot8_bf16_single(u32x4 a, u32x4 b, float acc) {
 }
 
 // Dual-row Wave 7 V_DUAL_DOT2ACC_F32_BF16 (VOPD Opcode 13): 16 BF16 FMAs in 4 dual-issue instructions!
-// Bank-staggered pinned VGPRs mathematically guarantee all 4 RDNA 3.5 VOPD bank/parity rules:
-//   vdst_x=v0(even), vdst_y=v1(odd), w=(v4..v7), xa=(v8..v11), xb=(v12..v15)
 __device__ __forceinline__ void dual_dot8_bf16_pair(
     u32x4 xa, u32x4 xb, u32x4 wv, float& acc0, float& acc1) {
   register float a0 asm("v0") = acc0;
@@ -165,7 +176,7 @@ __global__ void __launch_bounds__(256) k_bf16_gemv_tinyN(
       for (int w = 0; w < 8; ++w) tot += s_red[tid * 8 + w];
       if constexpr (APPLY_SIGMOID) {
         float tb = bf16_to_f(f_to_bf16_rne(tot));
-        tot = 1.0f / (1.0f + __expf(-tb));
+        tot = fast_sigmoid_bfg(tb);
       }
       Y[(int64_t)m * N + n] = f_to_bf16_rne(tot);
     }
@@ -205,12 +216,11 @@ __global__ void __launch_bounds__(256) k_bf16_gemv_gate_scale(
 #pragma unroll
       for (int w = 0; w < 8; ++w) tot += s_red[tid * 8 + w];
       float tb = bf16_to_f(f_to_bf16_rne(tot));
-      float sig = 1.0f / (1.0f + __expf(-tb));
+      float sig = fast_sigmoid_bfg(tb);
       s_g[tid] = bf16_to_f(f_to_bf16_rne(sig));
     }
   }
   __syncthreads();
-  // 128-bit u32x4 vectorized in-place scaling + v_perm_b32 packed BF16x2 RNE!
   const bool vec128 = ((H & 7) == 0) && (((uintptr_t)out & 15u) == 0u);
   if (vec128) {
     const int h8 = H >> 3;
@@ -244,6 +254,104 @@ __global__ void __launch_bounds__(256) k_bf16_gemv_gate_scale(
           uint32_t pair = row[j];
           row[j] = f32x2_to_bf16x2_rne(bf16_lo(pair) * g, bf16_hi(pair) * g);
         }
+      }
+    }
+  }
+}
+
+// v0.3.0: Fused in-place routed[m, :] = bf16(bf16(g[m] * shared[m, :]) + routed[m, :])
+// Replaces 2 allocations (2x21MB) + 2 launches (g*s, s2+f) in fold_finish with 1 zero-alloc in-place kernel!
+// Matches bf16(g * s) + f bit-for-bit!
+__global__ void __launch_bounds__(256) k_bf16_gate_fma_add_inplace(
+    const uint16_t* __restrict__ G,
+    const uint16_t* __restrict__ S,
+    uint16_t* __restrict__ F,
+    int M, int H) {
+  const int m = blockIdx.x;
+  if (m >= M) return;
+  const int tid = threadIdx.x;
+  const float g = bf16_to_f(G[m]);
+  const int h8 = H >> 3;
+  const u32x4* __restrict__ srow = reinterpret_cast<const u32x4*>(S + (int64_t)m * H);
+  u32x4* __restrict__ frow = reinterpret_cast<u32x4*>(F + (int64_t)m * H);
+  for (int j = tid; j < h8; j += 256) {
+    u32x4 sv = srow[j];
+    u32x4 fv = frow[j];
+    uint32_t sx0 = f32x2_to_bf16x2_rne(bf16_lo(sv.x) * g, bf16_hi(sv.x) * g);
+    uint32_t sx1 = f32x2_to_bf16x2_rne(bf16_lo(sv.y) * g, bf16_hi(sv.y) * g);
+    uint32_t sx2 = f32x2_to_bf16x2_rne(bf16_lo(sv.z) * g, bf16_hi(sv.z) * g);
+    uint32_t sx3 = f32x2_to_bf16x2_rne(bf16_lo(sv.w) * g, bf16_hi(sv.w) * g);
+    fv.x = f32x2_to_bf16x2_rne(bf16_lo(sx0) + bf16_lo(fv.x), bf16_hi(sx0) + bf16_hi(fv.x));
+    fv.y = f32x2_to_bf16x2_rne(bf16_lo(sx1) + bf16_lo(fv.y), bf16_hi(sx1) + bf16_hi(fv.y));
+    fv.z = f32x2_to_bf16x2_rne(bf16_lo(sx2) + bf16_lo(fv.z), bf16_hi(sx2) + bf16_hi(fv.z));
+    fv.w = f32x2_to_bf16x2_rne(bf16_lo(sx3) + bf16_lo(fv.w), bf16_hi(sx3) + bf16_hi(fv.w));
+    frow[j] = fv;
+  }
+}
+
+// v0.3.0: Fully fused in-place routed[m, :] += bf16(sigmoid(bf16(X[m, :] @ W)) * shared[m, :])
+// Replaces 3 launches (gate_sigmoid + g*s + s2+f) and 3 allocations with 1 single zero-alloc kernel!
+template <int MB>
+__global__ void __launch_bounds__(256) k_bf16_gemv_gate_add_inplace(
+    const uint16_t* __restrict__ X,
+    const uint16_t* __restrict__ W,
+    const uint16_t* __restrict__ S,
+    uint16_t* __restrict__ F,
+    int M, int K, int H) {
+  const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5;
+  const int m0 = blockIdx.x * MB;
+  const int k8 = K >> 3;
+  const u32x4* __restrict__ wrow = reinterpret_cast<const u32x4*>(W);
+  const u32x4* __restrict__ xbase = reinterpret_cast<const u32x4*>(X);
+  float acc[MB];
+#pragma unroll
+  for (int i = 0; i < MB; ++i) acc[i] = 0.0f;
+  for (int j = tid; j < k8; j += 256) {
+    const u32x4 wv = wrow[j];
+    accum_mb<MB>(xbase, k8, j, m0, M, wv, acc);
+  }
+  __shared__ float s_red[8 * MB];
+  __shared__ float s_g[MB];
+#pragma unroll
+  for (int i = 0; i < MB; ++i) {
+    float s = w32_sum(acc[i]);
+    if (lane == 0) s_red[i * 8 + wave] = s;
+  }
+  __syncthreads();
+  if (tid < MB) {
+    int m = m0 + tid;
+    if (m < M) {
+      float tot = 0.0f;
+#pragma unroll
+      for (int w = 0; w < 8; ++w) tot += s_red[tid * 8 + w];
+      float tb = bf16_to_f(f_to_bf16_rne(tot));
+      float sig = fast_sigmoid_bfg(tb);
+      s_g[tid] = bf16_to_f(f_to_bf16_rne(sig));
+    }
+  }
+  __syncthreads();
+  const int h8 = H >> 3;
+  const u32x4* __restrict__ s8 = reinterpret_cast<const u32x4*>(S);
+  u32x4* __restrict__ f8 = reinterpret_cast<u32x4*>(F);
+#pragma unroll
+  for (int i = 0; i < MB; ++i) {
+    const int m = m0 + i;
+    if (m < M) {
+      const float g = s_g[i];
+      const u32x4* srow = s8 + (int64_t)m * h8;
+      u32x4* frow = f8 + (int64_t)m * h8;
+      for (int j = tid; j < h8; j += 256) {
+        u32x4 sv = srow[j];
+        u32x4 fv = frow[j];
+        uint32_t sx0 = f32x2_to_bf16x2_rne(bf16_lo(sv.x) * g, bf16_hi(sv.x) * g);
+        uint32_t sx1 = f32x2_to_bf16x2_rne(bf16_lo(sv.y) * g, bf16_hi(sv.y) * g);
+        uint32_t sx2 = f32x2_to_bf16x2_rne(bf16_lo(sv.z) * g, bf16_hi(sv.z) * g);
+        uint32_t sx3 = f32x2_to_bf16x2_rne(bf16_lo(sv.w) * g, bf16_hi(sv.w) * g);
+        fv.x = f32x2_to_bf16x2_rne(bf16_lo(sx0) + bf16_lo(fv.x), bf16_hi(sx0) + bf16_hi(fv.x));
+        fv.y = f32x2_to_bf16x2_rne(bf16_lo(sx1) + bf16_lo(fv.y), bf16_hi(sx1) + bf16_hi(fv.y));
+        fv.z = f32x2_to_bf16x2_rne(bf16_lo(sx2) + bf16_lo(fv.z), bf16_hi(sx2) + bf16_hi(fv.z));
+        fv.w = f32x2_to_bf16x2_rne(bf16_lo(sx3) + bf16_lo(fv.w), bf16_hi(sx3) + bf16_hi(fv.w));
+        frow[j] = fv;
       }
     }
   }
@@ -307,8 +415,44 @@ void bf16_gemv_gate_scale_inplace(torch::Tensor X, torch::Tensor W, torch::Tenso
   else hipLaunchKernelGGL((k_bf16_gemv_gate_scale<8>), dim3((M + 7) >> 3), dim3(256), 0, stream, xp, wp, op, M, K, H);
 }
 
+void bf16_gate_fma_add_inplace(torch::Tensor G, torch::Tensor S, torch::Tensor F) {
+  TORCH_CHECK(G.is_cuda() && S.is_cuda() && F.is_cuda());
+  TORCH_CHECK(G.dtype() == torch::kBFloat16 && S.dtype() == torch::kBFloat16 && F.dtype() == torch::kBFloat16);
+  TORCH_CHECK(G.is_contiguous() && S.is_contiguous() && F.is_contiguous());
+  TORCH_CHECK(S.dim() == 2 && F.dim() == 2 && S.sizes() == F.sizes());
+  const int M = (int)S.size(0), H = (int)S.size(1);
+  TORCH_CHECK(G.numel() == M && (H % 8 == 0));
+  if (M == 0) return;
+  hipStream_t stream = at::hip::getCurrentHIPStream().stream();
+  hipLaunchKernelGGL(
+      k_bf16_gate_fma_add_inplace, dim3(M), dim3(256), 0, stream,
+      reinterpret_cast<const uint16_t*>(G.data_ptr()),
+      reinterpret_cast<const uint16_t*>(S.data_ptr()),
+      reinterpret_cast<uint16_t*>(F.data_ptr()), M, H);
+}
+
+void bf16_gemv_gate_add_inplace(torch::Tensor X, torch::Tensor W, torch::Tensor S, torch::Tensor F) {
+  TORCH_CHECK(X.is_cuda() && W.is_cuda() && S.is_cuda() && F.is_cuda());
+  TORCH_CHECK(X.dtype() == torch::kBFloat16 && W.dtype() == torch::kBFloat16 && S.dtype() == torch::kBFloat16 && F.dtype() == torch::kBFloat16);
+  TORCH_CHECK(X.is_contiguous() && W.is_contiguous() && S.is_contiguous() && F.is_contiguous());
+  TORCH_CHECK(X.dim() == 2 && W.dim() == 2 && S.dim() == 2 && F.dim() == 2 && W.size(0) == 1);
+  const int M = (int)X.size(0), K = (int)X.size(1), H = (int)S.size(1);
+  TORCH_CHECK(W.size(1) == K && S.size(0) == M && F.sizes() == S.sizes() && (K % 8 == 0) && (H % 8 == 0));
+  if (M == 0) return;
+  hipStream_t stream = at::hip::getCurrentHIPStream().stream();
+  const uint16_t* xp = reinterpret_cast<const uint16_t*>(X.data_ptr());
+  const uint16_t* wp = reinterpret_cast<const uint16_t*>(W.data_ptr());
+  const uint16_t* sp = reinterpret_cast<const uint16_t*>(S.data_ptr());
+  uint16_t* fp = reinterpret_cast<uint16_t*>(F.data_ptr());
+  if (M == 1) hipLaunchKernelGGL((k_bf16_gemv_gate_add_inplace<1>), dim3(1), dim3(256), 0, stream, xp, wp, sp, fp, M, K, H);
+  else if (M <= 4) hipLaunchKernelGGL((k_bf16_gemv_gate_add_inplace<4>), dim3(1), dim3(256), 0, stream, xp, wp, sp, fp, M, K, H);
+  else hipLaunchKernelGGL((k_bf16_gemv_gate_add_inplace<8>), dim3((M + 7) >> 3), dim3(256), 0, stream, xp, wp, sp, fp, M, K, H);
+}
+
 PYBIND11_MODULE(htr_bf16_gemv, m) {
   m.def("bf16_gemv_smalln", &bf16_gemv_smalln, "Wave 7 RDNA 3.5 V_DUAL_DOT2ACC_F32_BF16 small-N BF16 GEMV");
   m.def("bf16_gemv_gate_sigmoid", &bf16_gemv_gate_sigmoid, "Wave 7 RDNA 3.5 fused gate + sigmoid");
   m.def("bf16_gemv_gate_scale_inplace", &bf16_gemv_gate_scale_inplace, "Wave 7 RDNA 3.5 fused gate + sigmoid + 128-bit in-place scale");
+  m.def("bf16_gate_fma_add_inplace", &bf16_gate_fma_add_inplace, "v0.3.0 in-place routed += bf16(g * shared)");
+  m.def("bf16_gemv_gate_add_inplace", &bf16_gemv_gate_add_inplace, "v0.3.0 fused gate + sigmoid + in-place routed += bf16(g * shared)");
 }

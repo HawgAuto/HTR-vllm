@@ -338,7 +338,7 @@ class QSAIndexer(nn.Module):
                 if raw_key_cache.cache_rope_positions
                 else None
             ),
-            inv_freq=getattr(self.rotary_emb, "inv_freq", None) if _tf else None,
+            inv_freq=(getattr(self.rotary_emb, "inv_freq_div_2pi", None) if getattr(self.rotary_emb, "inv_freq_div_2pi", None) is not None else getattr(self.rotary_emb, "inv_freq", None)) if _tf else None,
             mscale=float(getattr(self.rotary_emb, "mscale", 1.0)),
         )
         return q

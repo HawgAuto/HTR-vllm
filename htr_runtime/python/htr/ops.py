@@ -90,6 +90,39 @@ DENSE_PREFILL_V2_MAX_M = int(os.environ.get("HTR_DENSE_PREFILL_V2_MAX_M", "16384
 _DPW_V2_MOD = None
 
 
+
+# v0.3.0: 4x4 PAD=12 + v_alignbit + lds_barrier() K=5 unsplit WMMA prefill (1.06-1.19x vs dequant_w+rocBLAS, 0 BF16 weight spike!)
+K5_4X4_PREFILL = os.environ.get("HTR_K5_4X4_PREFILL", "1") == "1"
+K5_UNSPLIT_DECODE = os.environ.get("HTR_K5_UNSPLIT_DECODE", "1") == "1"
+LMHEAD_K4_NS1 = os.environ.get("HTR_LMHEAD_K4_NS1", "1") == "1"
+_LMHEAD_K4_MOD = False
+K5_4X4_MIN_M = int(os.environ.get("HTR_K5_4X4_MIN_M", "257"))
+K5_4X4_MAX_M = int(os.environ.get("HTR_K5_4X4_MAX_M", "8192"))
+_K5_4X4_MOD = False
+
+
+def _get_k5_4x4_mod():
+    global _K5_4X4_MOD
+    if _K5_4X4_MOD is not False:
+        return _K5_4X4_MOD
+    import importlib.util
+    for cand in (
+        os.environ.get("HTR_K5_4X4_SO", ""),
+        os.path.join(os.environ.get("HTR_NATIVE_DIR", "/opt/vllm-htr/native-bin"), "ernie_k5_sp_prefill.so"),
+    ):
+        if cand and os.path.isfile(cand):
+            try:
+                sp = importlib.util.spec_from_file_location("ernie_k5_sp_prefill", cand)
+                m = importlib.util.module_from_spec(sp)
+                sp.loader.exec_module(m)
+                if hasattr(m, "dense_prefill_wmma_unsplit") and hasattr(m, "prologue_b16_m256"):
+                    _K5_4X4_MOD = m
+                    return _K5_4X4_MOD
+            except Exception:
+                pass
+    _K5_4X4_MOD = None
+    return None
+
 def _get_dpw_v2():
     global _DPW_V2_MOD
     if _DPW_V2_MOD is None:
@@ -144,6 +177,28 @@ def _k5sp_planes(qweight):
     return planes
 
 
+def _get_lmhead_k4_mod():
+    global _LMHEAD_K4_MOD
+    if _LMHEAD_K4_MOD is not False:
+        return _LMHEAD_K4_MOD
+    import importlib.util
+    for cand in (
+        os.environ.get("HTR_LMHEAD_K4_SO", ""),
+        os.path.join(os.environ.get("HTR_NATIVE_DIR", "/opt/vllm-htr/native-bin"), "htr_lmhead_k4_v30.so"),
+    ):
+        if cand and os.path.isfile(cand):
+            try:
+                sp = importlib.util.spec_from_file_location("htr_lmhead_k4_v30", cand)
+                m = importlib.util.module_from_spec(sp)
+                sp.loader.exec_module(m)
+                _LMHEAD_K4_MOD = m
+                return _LMHEAD_K4_MOD
+            except Exception:
+                pass
+    _LMHEAD_K4_MOD = None
+    return None
+
+
 def _ns_eff(mt, nt, nsplit):
     tps = ((nt + nsplit - 1) // nsplit + 3) // 4 * 4
     return (nt + tps - 1) // tps
@@ -155,6 +210,39 @@ def _linear_impl(x2, qweight, scales, su, sv, bias):
     mt, nt = qweight.shape[0], qweight.shape[1]
     if M == 0:
         return x2.new_empty((0, mt * 16))
+    if (
+        K5_UNSPLIT_DECODE
+        and 2 <= M <= 16
+        and x2.dtype == torch.bfloat16
+        and qweight.shape[2] == 40
+        and (mt % 8) == 0
+        and (bias is None or bias.dtype == torch.bfloat16)
+    ):
+        _k5m = _get_k5_4x4_mod()
+        if _k5m is not None and hasattr(_k5m, "gemv_k5_unsplit_epi"):
+            xt, xs, tok = E.prologue(x2, su)
+            ns = nsplit_for(mt, nt, min(M, 8))
+            if nt >= 32 and _ns_eff(mt, nt, ns) % 8 != 0:
+                for _c in (8, 16, 24, 32):
+                    if _c <= nt and _ns_eff(mt, nt, _c) % 8 == 0:
+                        ns = _c
+                        break
+            _e8 = int(EPI8 and _ns_eff(mt, nt, ns) % 8 == 0)
+            return _k5m.gemv_k5_unsplit_epi(qweight, xt, xs, tok, scales, float(CB), sv, bias, counters(x2.device), ns, _e8)
+    if (
+        LMHEAD_K4_NS1
+        and 5 <= M <= 16
+        and x2.dtype == torch.bfloat16
+        and qweight.shape[2] == 32
+        and mt >= 4096
+        and (mt % 8) == 0
+        and (nt % 2) == 0
+        and (bias is None or bias.dtype == torch.bfloat16)
+    ):
+        _lmm = _get_lmhead_k4_mod()
+        if _lmm is not None:
+            xt, xs, tok = E.prologue(x2, su)
+            return _lmm.lmhead_k4_wmma_ns1(qweight, xt, xs, tok, scales, float(CB), sv, bias)
     if DENSE_WMMA and dense_wmma.eligible(M, mt, nt, qweight.shape[2] // 8, x2.dtype):
         return dense_wmma.linear(E, x2, qweight, scales, su, sv, bias, CB, counters(x2.device))
     if M <= GEMV_MAX_M and x2.dtype in (torch.bfloat16, torch.float16) and use_fused(mt * 16, nt * 16, M):
@@ -222,6 +310,19 @@ def _linear_impl(x2, qweight, scales, su, sv, bias):
     ):
         xt, xs, tok = E.prologue(x2, su)
         return _dpw_ext().dense_prefill_wmma(qweight, xt, tok, scales, CB, sv, bias)
+    if (
+        K5_4X4_PREFILL
+        and K5_4X4_MIN_M <= M <= K5_4X4_MAX_M
+        and x2.dtype == torch.bfloat16
+        and qweight.shape[2] == 40
+        and mt >= 160 and nt >= 160 and (mt * nt) >= 40000
+        and (mt % 8) == 0 and (nt % 8) == 0
+    ):
+        _k5m = _get_k5_4x4_mod()
+        if _k5m is not None:
+            _xt, _tok = _k5m.prologue_b16_m256(x2, su)
+            _bm = 128 if M > 3584 else 256
+            return _k5m.dense_prefill_wmma_unsplit(qweight, _xt, _tok, scales, float(CB), sv, bias, _bm)
     if M > GEMV_MAX_M and PREFILL == "w":
         # Prefill: dequantize this weight to BF16 for the duration of the call, then the vendor BF16 GEMM. No
         # persistent BF16 copy is kept (a process-lifetime cache gave the same tokens but held ~4-6 GiB).
@@ -263,4 +364,81 @@ def linear(x, qweight, scales, su, sv, bias=None):
     """y = x @ W^T (+bias) for an HTR-W1 weight. x [..., n] -> [..., m] in x.dtype."""
     shp = x.shape
     y = htr_linear_op(x.reshape(-1, shp[-1]), qweight, scales, su, sv, bias)
+    return y.reshape(*shp[:-1], qweight.shape[0] * 16)
+
+
+def _sigmoid_mul_linear_impl(o2, g2, qweight, scales, su, sv, bias):
+    M = o2.shape[0]
+    mt, nt = qweight.shape[0], qweight.shape[1]
+    if M == 0:
+        return o2.new_empty((0, mt * 16))
+    D = o2.shape[1]
+    if (
+        o2.is_cuda
+        and o2.dtype == torch.bfloat16
+        and g2.dtype == torch.bfloat16
+        and o2.stride(1) == 1
+        and g2.stride(1) == 1
+        and qweight.dim() == 3
+        and qweight.shape[2] == 40
+        and (mt % 8) == 0
+        and (D % 128) == 0
+        and D <= 16384
+        and (bias is None or bias.dtype == torch.bfloat16)
+    ):
+        _k5m = _get_k5_4x4_mod()
+        if _k5m is not None and hasattr(_k5m, "sigmoid_mul_htr_prologue"):
+            if (
+                K5_4X4_PREFILL
+                and K5_4X4_MIN_M <= M <= K5_4X4_MAX_M
+                and M >= 256
+                and D >= 1024
+                and mt >= 160 and nt >= 160 and (mt * nt) >= 40000
+                and (nt % 8) == 0
+            ):
+                xt, _xs, tok = _k5m.sigmoid_mul_htr_prologue(o2, g2, su)
+                return _k5m.dense_prefill_wmma_unsplit(qweight, xt, tok, scales, float(CB), sv, bias, 256)
+            if K5_UNSPLIT_DECODE and 2 <= M <= 16 and hasattr(_k5m, "gemv_k5_unsplit_epi"):
+                xt, xs, tok = _k5m.sigmoid_mul_htr_prologue(o2, g2, su)
+                ns = nsplit_for(mt, nt, min(M, 8))
+                if nt >= 32 and _ns_eff(mt, nt, ns) % 8 != 0:
+                    for _c in (8, 16, 24, 32):
+                        if _c <= nt and _ns_eff(mt, nt, _c) % 8 == 0:
+                            ns = _c
+                            break
+                _e8 = int(EPI8 and _ns_eff(mt, nt, ns) % 8 == 0)
+                return _k5m.gemv_k5_unsplit_epi(qweight, xt, xs, tok, scales, float(CB), sv, bias, counters(o2.device), ns, _e8)
+            if M == 1 and EPI:
+                E = ext()
+                xt, xs, tok = _k5m.sigmoid_mul_htr_prologue(o2, g2, su)
+                ns = nsplit_for(mt, nt, 1)
+                _e8 = int(EPI8 and _ns_eff(mt, nt, ns) % 8 == 0)
+                return E.gemv_epi(qweight, xt, xs, tok, scales, float(CB), sv, bias, counters(o2.device), ns, 0, _e8)
+    return _linear_impl((o2 * torch.sigmoid(g2)).contiguous(), qweight, scales, su, sv, bias)
+
+
+@torch.library.custom_op("htr::sigmoid_mul_linear", mutates_args=())
+def htr_sigmoid_mul_linear_op(
+    o2: torch.Tensor, g2: torch.Tensor, qweight: torch.Tensor,
+    scales: torch.Tensor, su: torch.Tensor, sv: torch.Tensor,
+    bias: torch.Tensor | None,
+) -> torch.Tensor:
+    return _sigmoid_mul_linear_impl(o2, g2, qweight, scales, su, sv, bias)
+
+
+@htr_sigmoid_mul_linear_op.register_fake
+def _(o2, g2, qweight, scales, su, sv, bias):
+    return o2.new_empty((o2.shape[0], qweight.shape[0] * 16))
+
+
+def sigmoid_mul_linear(o, gate, qweight, scales, su, sv, bias=None):
+    """Fused y = (o * sigmoid(gate)) @ W^T (+bias) via sigmoid_mul_htr_prologue."""
+    shp = o.shape
+    o2 = o.reshape(-1, shp[-1])
+    g2 = gate.reshape(-1, shp[-1])
+    if o2.stride(1) != 1:
+        o2 = o2.contiguous()
+    if g2.stride(1) != 1:
+        g2 = g2.contiguous()
+    y = htr_sigmoid_mul_linear_op(o2, g2, qweight, scales, su, sv, bias)
     return y.reshape(*shp[:-1], qweight.shape[0] * 16)

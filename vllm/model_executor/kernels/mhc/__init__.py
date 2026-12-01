@@ -1,6 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-from .aiter import *
+import os as _mhc_os
+if _mhc_os.environ.get("VLLM_ROCM_USE_AITER") != "0":
+    from .aiter import *
+else:
+    mhc_pre_aiter = mhc_pre_delayed_aiter = mhc_post_aiter = mhc_fused_post_pre_aiter = hc_head_fused_aiter = None
 from .cpu import *
 from .tilelang import *
 from .torch import *

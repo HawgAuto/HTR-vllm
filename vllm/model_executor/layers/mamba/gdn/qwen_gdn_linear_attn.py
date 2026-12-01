@@ -211,7 +211,7 @@ def _htr_gdn_spec_fused_impl(
         slot_key = (dev_i, layer_key if layer_key is not None else state.data_ptr())
         entry = _HTR_GDN_DEFER_SLOTS.get(slot_key)
         if entry is None:
-            cap_t = max(_HTR_GDN_DEFER_CAP_TOKENS, 64)
+            cap_t = max(_HTR_GDN_DEFER_CAP_TOKENS, 16)
             vr_k = torch.empty((cap_t, H, 128), dtype=torch.float32, device=out.device)
             vr_v = torch.empty((cap_t, HV, 128), dtype=torch.bfloat16, device=out.device)
             vr_d = torch.empty((cap_t, HV), dtype=torch.float32, device=out.device)
@@ -524,6 +524,7 @@ class ChunkGatedDeltaRule(CustomOp):
         chunk_offsets: torch.Tensor | None = None,
         use_qk_l2norm_in_kernel: bool = True,
         core_attn_out: torch.Tensor | None = None,
+        fused_norm_gate: tuple | None = None,
     ):
         return fla_chunk_gated_delta_rule(
             q=q,
@@ -538,6 +539,7 @@ class ChunkGatedDeltaRule(CustomOp):
             chunk_offsets=chunk_offsets,
             use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
             core_attn_out=core_attn_out,
+            fused_norm_gate=fused_norm_gate,
         )
 
     def forward_cutedsl(
@@ -1472,6 +1474,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         b: torch.Tensor,
         a: torch.Tensor,
         core_attn_out: torch.Tensor,
+        fused_norm_gate: tuple | None = None,
     ):
         """Core conv1d + recurrent attention (standard path).
 
@@ -1741,11 +1744,43 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                         and query_non_spec.shape[1] == num_actual_tokens
                         and _direct_dm_on('gdn_ckpt_cat')):
                     _direct_out_buf = core_attn_out[:num_actual_tokens].unsqueeze(0)
+                _direct_fng = (
+                    fused_norm_gate
+                    if (
+                        _direct_out_buf is not None
+                        and fused_norm_gate is not None
+                        and self.gdn_prefill_backend not in ("flashinfer", "cutedsl")
+                    )
+                    else None
+                )
                 core_attn_out_non_spec, last_recurrent_state = _direct_mamba_ckpt.gdn_two_call(
                     self.chunk_gated_delta_rule, _direct_ck, query_non_spec, key_non_spec,
                     value_non_spec, g_non_spec, beta_non_spec, initial_state, ssm_state,
-                    prefill_state_indices, out_buf=_direct_out_buf)
+                    prefill_state_indices, out_buf=_direct_out_buf, fused_norm_gate=_direct_fng)
             else:
+                _out_buf = (
+                    core_attn_out[:num_actual_tokens]
+                    if (
+                        not split_non_spec
+                        and spec_sequence_masks is None
+                        and query_non_spec.shape[1] == num_actual_tokens
+                    )
+                    else None
+                )
+                _fng = (
+                    fused_norm_gate
+                    if (
+                        _out_buf is not None
+                        and fused_norm_gate is not None
+                        and self.gdn_prefill_backend not in ("flashinfer", "cutedsl")
+                    )
+                    else None
+                )
+                _cgdr_kw = {}
+                if _out_buf is not None:
+                    _cgdr_kw["core_attn_out"] = _out_buf
+                if _fng is not None:
+                    _cgdr_kw["fused_norm_gate"] = _fng
                 (
                     core_attn_out_non_spec,
                     last_recurrent_state,
@@ -1761,6 +1796,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                     chunk_indices=attn_metadata.chunk_indices,
                     chunk_offsets=attn_metadata.chunk_offsets,
                     use_qk_l2norm_in_kernel=False,
+                    **_cgdr_kw,
                 )
                 # Init cache
                 ssm_state[prefill_state_indices] = last_recurrent_state.to(ssm_state.dtype)
@@ -2189,18 +2225,39 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                 output_gate_activation=self.norm.activation,
             )
             return
+        num_actual_tokens = attn_metadata.num_actual_tokens
+        _fused_done = [False]
+        _fng = None
+        if (
+            attn_metadata.num_prefills > 0
+            and attn_metadata.num_decodes == 0
+            and attn_metadata.num_spec_decodes == 0
+            and attn_metadata.spec_sequence_masks is None
+            and self.norm.norm_before_gate
+            and self.norm.bias is None
+            and (self.norm.group_size is None or self.norm.group_size == self.head_v_dim)
+            and self.norm.activation in ("silu", "sigmoid")
+        ):
+            _fng = (
+                output_gate[:num_actual_tokens],
+                self.norm.weight,
+                self.norm.eps,
+                self.norm.activation == "sigmoid",
+                _fused_done,
+            )
         self._forward_core(
             mixed_qkv=mixed_qkv,
             b=b.contiguous(),
             a=a.contiguous(),
             core_attn_out=core_attn_out,
+            fused_norm_gate=_fng,
         )
-        num_actual_tokens = attn_metadata.num_actual_tokens
-        self._rms_norm_gated_cuda(
-            core_attn_out[:num_actual_tokens],
-            output_gate[:num_actual_tokens],
-            core_attn_out[:num_actual_tokens],
-        )
+        if not _fused_done[0]:
+            self._rms_norm_gated_cuda(
+                core_attn_out[:num_actual_tokens],
+                output_gate[:num_actual_tokens],
+                core_attn_out[:num_actual_tokens],
+            )
 
 
 _DIRECT_GDN_EMPTY = os.environ.get("DIRECT_GDN_EMPTY") == "1"

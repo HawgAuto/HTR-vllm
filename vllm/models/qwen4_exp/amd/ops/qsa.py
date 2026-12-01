@@ -10,6 +10,24 @@ _DIRECT_MTP_PBOUND = os.environ.get("DIRECT_QSA_MTP_PBOUND") == "1"
 
 import torch
 
+_MQA_WMMA_AOT = None
+def _get_mqa_wmma_aot():
+    global _MQA_WMMA_AOT
+    if _MQA_WMMA_AOT is None:
+        import os as _os
+        if _os.environ.get("HTR_MQA_WMMA_AOT", "1") == "1":
+            for cand in (
+                _os.environ.get("HTR_MQA_WMMA_HSACO", ""),
+                _os.path.join(_os.environ.get("HTR_NATIVE_DIR", "/opt/vllm-htr/native-bin"), "qsa_mqa_wmma_v30.hsaco"),
+            ):
+                if cand and _os.path.isfile(cand):
+                    import direct_hip_module_v1 as _hm
+                    _MQA_WMMA_AOT = (_hm, _hm.Module(cand))
+                    break
+        if _MQA_WMMA_AOT is None:
+            _MQA_WMMA_AOT = False
+    return _MQA_WMMA_AOT
+
 _MQA_PAGED_AOT = None
 def _get_mqa_paged_aot():
     global _MQA_PAGED_AOT
@@ -59,16 +77,17 @@ _HTR_QSA_TCE_HSACO = os.environ.get(
     "HTR_QSA_TCE_HSACO",
     os.path.join(os.environ.get("HTR_NATIVE_DIR", "/opt/vllm-htr/native-bin"), "qsa_topk_canon_expand_fused.hsaco"),
 )
-_HTR_QSA_TCE_SHA256 = "09168ad8ccac920173f24a744e0f92d3982c57a8ce413da5f59203205d45400e"
+_HTR_QSA_TCE_SHA256 = "2cb2c20a86618281260c9a3e33bd3100de9574d399f9cd170a497bf920fe66d9"
 _TCE_MOD = {}
 
 
-def _topk_ce_fused_eligible(logits, visible_blocks, query_positions, sequence_lengths, token_to_req, out, block_topk):
+def _topk_ce_fused_eligible(logits, visible_blocks, query_positions, sequence_lengths, token_to_req, out, block_topk, compress_ratio=4):
     return (
         _HTR_QSA_TOPK_CE_FUSED
         and current_platform.is_rocm()
         and logits.is_cuda
         and 1 <= block_topk <= 512
+        and compress_ratio >= 1 and (compress_ratio & (compress_ratio - 1)) == 0
         and logits.dtype == torch.float32
         and visible_blocks.dtype == torch.int32
         and query_positions.dtype == torch.int64
@@ -1013,6 +1032,44 @@ def qsa_mqa_paged(
     visible_blocks = torch.empty(q.shape[0], dtype=torch.int32, device=q.device)
     if not q.shape[0] or not columns:
         return logits, visible_blocks
+    if (
+        q.shape[0] >= 32
+        and q.dtype == torch.bfloat16
+        and k_cache.dtype == torch.bfloat16
+        and q.shape[1] <= 4
+        and q.shape[2] == 128
+        and k_cache.ndim == 4
+        and k_cache.shape[2] == 1
+        and k_cache.shape[3] == 128
+        and page_table.dtype == torch.int32
+        and token_to_req.dtype == torch.int32
+        and query_positions.dtype in (torch.int32, torch.int64)
+        and sequence_lengths.dtype == torch.int32
+    ):
+        wmma_aot = _get_mqa_wmma_aot()
+        if wmma_aot:
+            import ctypes as _ct
+            _hm, _m = wmma_aot
+            I32, I64, F32 = _ct.c_int32, _ct.c_int64, _ct.c_float
+            _fn = "qsa_mqa_wmma_bf16_i64" if query_positions.dtype == torch.int64 else "qsa_mqa_wmma_bf16"
+            _k3 = k_cache.squeeze(2)
+            _m.launch(
+                _fn,
+                ((int(q.shape[0]) + 63) // 64, (int(columns) + 63) // 64, 1),
+                (128, 1, 1),
+                [
+                    _hm.ptr(q), _hm.ptr(_k3), _hm.ptr(page_table), _hm.ptr(token_to_req),
+                    _hm.ptr(query_positions), _hm.ptr(sequence_lengths),
+                    _hm.ptr(visible_blocks), _hm.ptr(logits),
+                    I64(q.stride(0)), I64(q.stride(1)), I64(q.stride(2)),
+                    I64(_k3.stride(0)), I64(_k3.stride(1)), I64(_k3.stride(2)),
+                    I64(page_table.stride(0)), I64(page_table.stride(1)), I64(logits.stride(0)),
+                    I32(q.shape[0]), I32(columns), I32(_k3.shape[0]), I32(page_table.shape[0]),
+                    F32(1.0 / float(score_divisor)), I32(_k3.shape[1]), I32(page_table.shape[1]),
+                    I32(q.shape[1]), I32(compress_ratio),
+                ],
+            )
+            return logits, visible_blocks
     if _mqa_v5_eligible(q, k_cache, page_table, token_to_req, query_positions, sequence_lengths):
         _mqa_v5_run(q, k_cache, page_table, token_to_req, query_positions, sequence_lengths,
                     visible_blocks, logits, columns, compress_ratio, float(score_divisor))
@@ -1195,7 +1252,7 @@ def qsa_select_paged_tokens(
         if _topk_ce_fused_eligible(
             logits, visible_blocks,
             query_positions[row_slice], sequence_lengths, token_to_req[row_slice],
-            out[row_slice], block_topk,
+            out[row_slice], block_topk, compress_ratio,
         ):
             _topk_ce_fused_run(
                 logits, visible_blocks,

@@ -680,6 +680,10 @@ class EngineCore:
                 import os as _os
                 import torch as _torch
                 if _os.environ.get("HTR_IDLE_CACHE_TRIM", "1") == "1" and _torch.cuda.is_available():
+                    import sys as _sys
+                    _rm = _sys.modules.get("htr_moe_serve.routes")
+                    if _rm is not None and hasattr(_rm, "clear_prefill_scratch"):
+                        _rm.clear_prefill_scratch()
                     _gap = _torch.cuda.memory_reserved() - _torch.cuda.memory_allocated()
                     if _gap >= 128 * 1024 * 1024:
                         _torch.cuda.empty_cache()

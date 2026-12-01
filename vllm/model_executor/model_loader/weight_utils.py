@@ -952,7 +952,7 @@ def safetensors_weights_iterator(
                         continue
                     param = f.get_tensor(name)
                     yield name, param
-        if total_bytes > 32 * 1024**3 and hasattr(os, "posix_fadvise"):
+        if total_bytes > 2 * 1024**3 and hasattr(os, "posix_fadvise"):
             try:
                 _fd = os.open(st_file, os.O_RDONLY)
                 try:

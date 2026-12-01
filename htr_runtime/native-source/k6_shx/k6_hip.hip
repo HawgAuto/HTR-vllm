@@ -9,6 +9,25 @@
 #include "inc_moe2.inc"
 namespace k6a {
 using namespace inc_moe;
+__device__ __forceinline__ void k6_lds_barrier() {
+  asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
+}
+__device__ __forceinline__ void divmod_small(int it, int nb, int& q, int& r) {
+  // nb is always in 1..10 (compile-time/tiny chunk size): 0 v_div_*!
+  if (nb == 5) { q = (it * 13108) >> 16; r = it - q * 5; }
+  else if (nb == 10) { q = (it * 6554) >> 16; r = it - q * 10; }
+  else if (nb == 3) { q = (it * 21846) >> 16; r = it - q * 3; }
+  else if (nb == 4) { q = it >> 2; r = it & 3; }
+  else if (nb == 2) { q = it >> 1; r = it & 1; }
+  else if (nb == 1) { q = it; r = 0; }
+  else {
+    float inv = inc_rcpf_nr((float)nb);
+    q = (int)((float)it * inv);
+    if (q * nb > it) --q;
+    if ((q + 1) * nb <= it) ++q;
+    r = it - q * nb;
+  }
+}
 struct K6Args { MoeArgs a; int sh_g; const float* sg; };
 typedef float k6_f4 __attribute__((ext_vector_type(4)));
 typedef _Float16 k6_h4 __attribute__((ext_vector_type(4)));
@@ -24,7 +43,7 @@ __device__ __forceinline__ void tile_loop_n(const uint32_t* __restrict__ qm, siz
                                           _Float16 (*xs_l)[NBL * 128], float (*bscale)[NBL], float* a0, float* a1) {
   const int g = lane >> 3, q = lane & 7;
   const int jlim = nb * 8;
-  if constexpr (NT == 2 && K >= 4 && M <= 2) {
+  if constexpr (NT == 2 && K >= 4 && M <= 4) {
     int jl = g;
     if (jl < jlim) {
       const uint32_t* tp0 = qm + (size_t)i * pitch + (size_t)(b0 * 8 + jl) * (8 * K);
@@ -179,14 +198,14 @@ __global__ __launch_bounds__(256, 4) void k6_moe(K6Args A6) {
     // ---- prologue: x~ = f16(H128(su . x) / blockscale) for this chunk, rows r < mr
     if constexpr ((OPT & 8) != 0) {
       for (int it = w; it < prow * nb; it += 8) {
-        const int r = it / nb, bl = it % nb;
+        int r, bl; divmod_small(it, nb, r, bl);
 #pragma unroll
         for (int e2 = 0; e2 < 4; ++e2) xs_l[r][bl * 128 + lane * 4 + e2] = (_Float16)0.25f;
         if (lane == 0) { bscale[r][bl] = 1.f; bsum[r][bl] = 32.f; }
       }
     } else
     for (int it = w; it < prow * nb; it += 8) {
-      const int r = it / nb, bl = it % nb, base = (b0 + bl) * 128 + lane * 4;
+      int r, bl; divmod_small(it, nb, r, bl); const int base = (b0 + bl) * 128 + lane * 4;
       float v[4];
       if (r < mr) {
         if constexpr (PH == 0) {
@@ -217,7 +236,7 @@ __global__ __launch_bounds__(256, 4) void k6_moe(K6Args A6) {
       float mx = fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3])));
       mx = wave_max(mx);
       const float sc = mx > 0.f ? (mx * (1.0f / 11.313708498984761f)) * (1.0f / 32768.0f) : 1.0f;
-      const float inv = (1.0f / 11.313708498984761f) / sc;
+      const float inv = mx > 0.f ? (32768.0f * inc_rcpf_nr(mx)) : (1.0f / 11.313708498984761f);
       k6_h4 h4;
       h4.x = (_Float16)(v[0] * inv);
       h4.y = (_Float16)(v[1] * inv);
@@ -228,7 +247,7 @@ __global__ __launch_bounds__(256, 4) void k6_moe(K6Args A6) {
       sum = wave_sum(sum);
       if (lane == 0) { bscale[r][bl] = sc; bsum[r][bl] = sum; }
     }
-    __syncthreads();
+    k6_lds_barrier();
     // ---- trellis GEMV over this WG's 8 strips x chunk
     if constexpr (KF != 0 && (OPT & 1) != 0) {
       if (shg) {
@@ -276,7 +295,7 @@ __global__ __launch_bounds__(256, 4) void k6_moe(K6Args A6) {
       }
     }
     if constexpr (CHUNKED_GU) {
-      if (b0 + chunk_step < b_limit) __syncthreads();
+      if (b0 + chunk_step < b_limit) k6_lds_barrier();
     }
   }
 #pragma unroll
@@ -289,7 +308,7 @@ __global__ __launch_bounds__(256, 4) void k6_moe(K6Args A6) {
   if constexpr (NSC == 1 && (OPT & 64) != 0 && (OPT & 16) == 0) {
     // v0.2.7 ZERO-SPLIT-K fast path: reuse xs_l LDS (dead after tile_loop_n, >= M*128*4 bytes when NBL >= 2!)
     static_assert(NBL >= 2, "NSC==1 LDS epilogue requires NBL >= 2");
-    __syncthreads();
+    k6_lds_barrier();
     float (*ep_lds)[128] = reinterpret_cast<float (*)[128]>(xs_l);
     if ((lane >> 3) == 0) {
 #pragma unroll
@@ -300,7 +319,7 @@ __global__ __launch_bounds__(256, 4) void k6_moe(K6Args A6) {
         ep_lds[r][w * 16 + 2 * q + 1] = a1[r] - off;
       }
     }
-    __syncthreads();
+    k6_lds_barrier();
     if (w < mr) {
       const int r = w;
       const k6_f4 s4 = *reinterpret_cast<const k6_f4*>(&ep_lds[r][lane * 4]);
@@ -457,7 +476,12 @@ __global__ void k6_plan(const int* __restrict__ ids, int A, int topk, int M, int
     else {
       int c = 0;
       for (int b = a; b < A && c < M; ++b)
-        if (ids[b] == e) { grp_rows[a * M + c] = b / topk; slot[b] = a * M + c; ++c; }
+        if (ids[b] == e) {
+          int bq = (topk == 10) ? ((b * 6554) >> 16) : (int)((float)b * inc_rcpf_nr((float)topk));
+          if (bq * topk > b) --bq;
+          if ((bq + 1) * topk <= b) ++bq;
+          grp_rows[a * M + c] = bq; slot[b] = a * M + c; ++c;
+        }
       grp_e[a] = e; grp_n[a] = c;
       for (int c2 = c; c2 < M; ++c2) grp_rows[a * M + c2] = 0;
       atomicAdd(&s_ng, 1);
@@ -487,7 +511,7 @@ __global__ void k6_plan(const int* __restrict__ ids, int A, int topk, int M, int
       float q = 0.f;
       for (int k = 0; k < 8; ++k) q += red[k * 32 + a];
       q = wave_sum(q);
-      if (a == 0) sg[t] = 1.0f / (1.0f + __expf(-q));
+      if (a == 0) sg[t] = inc_rcpf_nr(1.0f + __expf(-q));
     }
     __syncthreads();
   }

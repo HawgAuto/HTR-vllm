@@ -32,7 +32,9 @@ __device__ __forceinline__ uint32_t f2bf_rne(float f) {
   return u >> 16;
 }
 __device__ __forceinline__ float bfround(float f) { return __uint_as_float(f2bf_rne(f) << 16); }
-__device__ __forceinline__ float sigm(float x) { return 1.0f / (1.0f + expf(-x)); }
+__device__ __forceinline__ void lds_barrier() { asm volatile("s_waitcnt lgkmcnt(0)\ns_barrier" ::: "memory"); }
+__device__ __forceinline__ float fast_sigm(float x) { return __builtin_amdgcn_rcpf(1.0f + __expf(-x)); }
+__device__ __forceinline__ float sigm(float x) { return fast_sigm(x); }
 __device__ __forceinline__ bf16x16 cat16(u32x4 x0, u32x4 x1) {
   return __builtin_bit_cast(bf16x16, (u32x8){x0[0], x0[1], x0[2], x0[3], x1[0], x1[1], x1[2], x1[3]});
 }
@@ -246,7 +248,7 @@ __global__ void __launch_bounds__(96 * RG) hc_dn5q(const __bf16* __restrict__ xn
     if (tid == 0) cnt[blockIdx.x] = 0u;
   }
 
-  const float invhc = 1.0f / (float)HC;
+  const float invhc = __builtin_amdgcn_rcpf((float)HC);
 #pragma unroll
   for (int e = 0; e < 8; ++e) {
     const int row = m0 + 16 * rg + 2 * e + (lane >> 4);
@@ -265,16 +267,21 @@ __global__ void __launch_bounds__(96 * RG) hc_dn5q(const __bf16* __restrict__ xn
   }
 }
 
-// ------------------------------------------------------------------------------------------------ hc_ugmqq
+// ------------------------------------------------------------------------------------------------ hc_ugmqq (0 div, lds_barrier, batched xn loads, coalesced u32x4 y store!)
 template <int MW, int RF, int LY>
 __global__ void __launch_bounds__(64 * MW) hc_ugmqq(const __bf16* __restrict__ lora, const uint8_t* __restrict__ uq,
                                                      const uint32_t* __restrict__ usz, int NG,
                                                      const __bf16* __restrict__ xn, __bf16* __restrict__ y, int M, int H, int HC,
                                                      int R, long long s_lora, long long s_y) {
   constexpr int T = 64 * MW;
-  constexpr int BCH = 128 * 2;          // 16-byte u8 chunks per B stage (128 cols x 32 K)
+  constexpr int BCH = 128 * 2;
   constexpr int NB = (BCH + T - 1) / T;
-  __shared__ __attribute__((aligned(16))) uint32_t Bs[2][128 * RS];
+  // 20,480 B LDS -> also reused as 64 x 128 BF16 (16,384 B) coalesced y staging buffer in epilogue!
+  __shared__ __attribute__((aligned(16))) union {
+    uint32_t Bs[2][128 * RS];        // 20,480 B
+    uint16_t y_stage[64 * 136];      // 17,408 B (64 rows x 128 cols + 8 BF16 padding)
+  } u_lds;
+
   const int m0 = (RF ? blockIdx.x : blockIdx.y) * (16 * MW), n0 = (RF ? blockIdx.y : blockIdx.x) * 128;
   const int tid = threadIdx.x, wave = tid >> 5, lane = tid & 31, l16 = lane & 15;
   const int wm = wave % MW, wn = wave / MW;
@@ -283,21 +290,23 @@ __global__ void __launch_bounds__(64 * MW) hc_ugmqq(const __bf16* __restrict__ l
   f32x8 mix[4], acc[4];
 #pragma unroll
   for (int j = 0; j < 4; ++j) mix[j] = (f32x8){0, 0, 0, 0, 0, 0, 0, 0};
-  const int KC = R / 32, NT = HC * KC;
+
+  const int KC = R >> 5;
   u32x4 bp[NB];
-  float bs[NB], bnzs[NB];
-  auto gloadB = [&](int t) {
-    const int s = t / KC, k0 = (t - s * KC) * 32;
+  float bs_sc[NB], bnzs[NB];
+  auto gloadB = [&](int s, int kci) {
+    const int k0 = kci << 5;
+    const bool load_z = (kci & 3) == 0;
 #pragma unroll
     for (int i = 0; i < NB; ++i) {
       const int c = tid + T * i;
       if (c < BCH) {
         const long long row = (long long)(s * H + n0 + (c >> 1));
         bp[i] = *(const u32x4*)(uq + row * R + k0 + 16 * (c & 1));
-        if ((k0 & 127) == 0) {
+        if (load_z) {
           const uint32_t z = usz[row * NG + (k0 >> 7)];
           const float sc = h2f(z & 0xFFFFu);
-          bs[i] = sc;
+          bs_sc[i] = sc;
           bnzs[i] = -(float)((z >> 16) & 255u) * sc;
         }
       }
@@ -309,62 +318,112 @@ __global__ void __launch_bounds__(64 * MW) hc_ugmqq(const __bf16* __restrict__ l
       const int c = tid + T * i;
       if (c < BCH) {
         u32x4 lo, hi;
-        deq16_pos_s_nzs(bp[i], bs[i], bnzs[i], lo, hi);
-        *(u32x4*)(&Bs[buf][sw4(c >> 1, 2 * (c & 1))]) = lo;
-        *(u32x4*)(&Bs[buf][sw4(c >> 1, 2 * (c & 1) + 1)]) = hi;
+        deq16_pos_s_nzs(bp[i], bs_sc[i], bnzs[i], lo, hi);
+        *(u32x4*)(&u_lds.Bs[buf][sw4(c >> 1, 2 * (c & 1))]) = lo;
+        *(u32x4*)(&u_lds.Bs[buf][sw4(c >> 1, 2 * (c & 1) + 1)]) = hi;
       }
     }
   };
-  gloadB(0);
+
+  gloadB(0, 0);
   sstoreB(0);
-  __syncthreads();
-  for (int t = 0; t < NT; ++t) {
-    const int s = t / KC, kci = t - s * KC, buf = t & 1;
-    if (kci == 0) {
+  lds_barrier();
+
+  int buf = 0;
+  for (int s = 0; s < HC; ++s) {
 #pragma unroll
-      for (int j = 0; j < 4; ++j) acc[j] = (f32x8){0, 0, 0, 0, 0, 0, 0, 0};
-    }
-    u32x4 av[4];
+    for (int j = 0; j < 4; ++j) acc[j] = (f32x8){0, 0, 0, 0, 0, 0, 0, 0};
+
+    for (int kci = 0; kci < KC; ++kci) {
+      const bool has_next = (kci + 1 < KC) || (s + 1 < HC);
+      const int ns = (kci + 1 < KC) ? s : (s + 1);
+      const int nk = (kci + 1 < KC) ? (kci + 1) : 0;
+
+      u32x4 av[4];
 #pragma unroll
-    for (int c = 0; c < 4; ++c) av[c] = *(const u32x4*)(ap + kci * 32 + 8 * c);
-    if (t + 1 < NT) gloadB(t + 1);
-    const uint32_t* bs = Bs[buf];
+      for (int c = 0; c < 4; ++c) av[c] = *(const u32x4*)(ap + (kci << 5) + 8 * c);
+      if (has_next) gloadB(ns, nk);
+
+      const uint32_t* bs = u_lds.Bs[buf];
 #pragma unroll
-    for (int kc = 0; kc < 2; ++kc) {
-      const bf16x16 af = cat16(av[2 * kc], av[2 * kc + 1]);
-#pragma unroll
-      for (int j = 0; j < 4; ++j) {
-        const int n = 64 * wn + 16 * j + l16;
-        const bf16x16 bf = cat16(*(const u32x4*)(&bs[sw4(n, 2 * kc)]), *(const u32x4*)(&bs[sw4(n, 2 * kc + 1)]));
-        acc[j] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(af, bf, acc[j]);
-      }
-    }
-    if (kci == KC - 1) {
-#pragma unroll
-      for (int e = 0; e < 8; ++e) {
-        const int r = m0 + wm * 16 + 2 * e + (lane >> 4);
-        const int gc0 = s * H + n0 + 64 * wn;
-        const __bf16* xrow0 = xn + xaddr<LY>(r, gc0, HC * H) + l16;
-        const __bf16* xrow1 = xn + xaddr<LY>(r, gc0 + 32, HC * H) + l16;
+      for (int kc = 0; kc < 2; ++kc) {
+        const bf16x16 af = cat16(av[2 * kc], av[2 * kc + 1]);
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
-          const float g = bfround(acc[j][e]);
-          const float xv = bf2f(*(const uint16_t*)(((j >> 1) ? xrow1 : xrow0) + 16 * (j & 1)));
-          mix[j][e] = __builtin_fmaf(sigm(g), xv, mix[j][e]);
+          const int n = 64 * wn + 16 * j + l16;
+          const bf16x16 bf = cat16(*(const u32x4*)(&bs[sw4(n, 2 * kc)]), *(const u32x4*)(&bs[sw4(n, 2 * kc + 1)]));
+          acc[j] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(af, bf, acc[j]);
+        }
+      }
+
+      if (kci == KC - 1) {
+        // Issue xn loads in batches of 4 rows ahead of fast_sigm so DRAM latency hides behind expf/rcpf!
+        const int gc0 = s * H + n0 + 64 * wn;
+#pragma unroll
+        for (int eb = 0; eb < 8; eb += 2) {
+          uint16_t xv[2][4];
+#pragma unroll
+          for (int k = 0; k < 2; ++k) {
+            const int r = m0 + wm * 16 + 2 * (eb + k) + (lane >> 4);
+            const __bf16* xrow0 = xn + xaddr<LY>(r, gc0, HC * H) + l16;
+            const __bf16* xrow1 = xn + xaddr<LY>(r, gc0 + 32, HC * H) + l16;
+            xv[k][0] = *(const uint16_t*)(xrow0);
+            xv[k][1] = *(const uint16_t*)(xrow0 + 16);
+            xv[k][2] = *(const uint16_t*)(xrow1);
+            xv[k][3] = *(const uint16_t*)(xrow1 + 16);
+          }
+#pragma unroll
+          for (int k = 0; k < 2; ++k) {
+            const int e = eb + k;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+              const float g = bfround(acc[j][e]);
+              mix[j][e] = __builtin_fmaf(fast_sigm(g), bf2f(xv[k][j]), mix[j][e]);
+            }
+          }
+        }
+      }
+
+      if (has_next) {
+        sstoreB(buf ^ 1);
+        lds_barrier();
+      }
+      buf ^= 1;
+    }
+  }
+
+  // Coalesced 128-bit u32x4 y store via u_lds.y_stage (64 rows x 128 cols per pass)!
+  const float inv = __builtin_amdgcn_rcpf((float)HC);
+  constexpr int NPASS = (MW + 3) / 4;  // MW=8 -> 2 passes of 64 rows; MW=4 -> 1 pass of 64 rows
+  lds_barrier();
+#pragma unroll
+  for (int pass = 0; pass < NPASS; ++pass) {
+    const int wm_lo = pass * 4;
+    if (wm >= wm_lo && wm < wm_lo + 4) {
+      const int local_wm = wm - wm_lo;
+#pragma unroll
+      for (int e = 0; e < 8; ++e) {
+        const int lr = local_wm * 16 + 2 * e + (lane >> 4);
+        const int c0 = 64 * wn + l16;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+          u_lds.y_stage[lr * 136 + c0 + 16 * j] = (uint16_t)f2bf_rne(mix[j][e] * inv);
         }
       }
     }
-    if (t + 1 < NT) sstoreB(buf ^ 1);
-    __syncthreads();
-  }
-  const float inv = 1.0f / (float)HC;
+    lds_barrier();
+    // All T threads cooperate to store 64 rows x 16 u32x4 = 1024 u32x4 (coalesced 128-bit!)
+    const int row_base = m0 + wm_lo * 16;
 #pragma unroll
-  for (int e = 0; e < 8; ++e) {
-    const int r = m0 + wm * 16 + 2 * e + (lane >> 4);
-    if (r >= M) continue;
-    __bf16* yrow = y + (long long)r * s_y + n0 + 64 * wn + l16;
-#pragma unroll
-    for (int j = 0; j < 4; ++j) *(uint16_t*)(yrow + 16 * j) = (uint16_t)f2bf_rne(mix[j][e] * inv);
+    for (int it = tid; it < 64 * 16; it += T) {
+      const int lr = it >> 4, c8 = it & 15;
+      const int gr = row_base + lr;
+      if (gr < M) {
+        *(u32x4*)(y + (long long)gr * s_y + n0 + c8 * 8) =
+            *(const u32x4*)(&u_lds.y_stage[lr * 136 + c8 * 8]);
+      }
+    }
+    if (pass + 1 < NPASS) lds_barrier();
   }
 }
 

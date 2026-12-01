@@ -14,20 +14,26 @@ __device__ __forceinline__ uint16_t f32_to_bf16_rne(float f) {
   u += 0x7fffu + ((u >> 16) & 1u);
   return (uint16_t)(u >> 16);
 }
+template <int CTRL> __device__ __forceinline__ float dpp_add(float v) {
+  int iv = __builtin_bit_cast(int, v);
+  int ov = __builtin_amdgcn_update_dpp(0, iv, CTRL, 0xf, 0xf, true);
+  return v + __builtin_bit_cast(float, ov);
+}
 __device__ __forceinline__ float warp_sum32(float v) {
-  v += __shfl_xor(v, 16, 32);
-  v += __shfl_xor(v, 8, 32);
-  v += __shfl_xor(v, 4, 32);
-  v += __shfl_xor(v, 2, 32);
-  v += __shfl_xor(v, 1, 32);
-  return v;
+  v = dpp_add<0x161>(v);
+  v = dpp_add<0x162>(v);
+  v = dpp_add<0x164>(v);
+  v = dpp_add<0x168>(v);
+  int iv = __builtin_bit_cast(int, v);
+  int hi = (int)__builtin_amdgcn_permlanex16((unsigned)iv, (unsigned)iv, 0u, 0u, false, false);
+  return v + __builtin_bit_cast(float, hi);
 }
 
 __device__ __forceinline__ void norm_rope_wave32(
     float x0, float x1, float x2, float x3,
     int64_t pos_t, int64_t pos_h, int64_t pos_w,
     const uint16_t* __restrict__ cos_sin_ptr,
-    const float* __restrict__ inv_freq_ptr,
+    const void* __restrict__ inv_freq_ptr,
     float mscale,
     const uint16_t* __restrict__ norm_w_ptr,
     float eps,
@@ -55,8 +61,15 @@ __device__ __forceinline__ void norm_rope_wave32(
   }
 
   float c_val, s_val;
-  if (table_free) {
-    float ang = (float)pos * inv_freq_ptr[lane];
+  if (table_free == 2) {
+    double turns = static_cast<double>(pos) * reinterpret_cast<const double*>(inv_freq_ptr)[lane];
+    float frac = static_cast<float>(turns - floor(turns));
+    float sc = __builtin_amdgcn_cosf(frac);
+    float ss = __builtin_amdgcn_sinf(frac);
+    c_val = bf16_to_f32(f32_to_bf16_rne(sc * mscale));
+    s_val = bf16_to_f32(f32_to_bf16_rne(ss * mscale));
+  } else if (table_free == 1) {
+    float ang = (float)pos * reinterpret_cast<const float*>(inv_freq_ptr)[lane];
     float sc, ss;
     sincosf(ang, &ss, &sc);
     c_val = bf16_to_f32(f32_to_bf16_rne(sc * mscale));
@@ -73,7 +86,7 @@ __device__ __forceinline__ void norm_rope_wave32(
 extern "C" __global__ void __launch_bounds__(128) qsa_pre_indexer_q_bf16(
     const uint16_t* __restrict__ q_ptr, int64_t q_stride_token,
     const int64_t* __restrict__ pos_ptr, int64_t pos_stride_axis, int64_t pos_stride_token,
-    const uint16_t* __restrict__ cos_sin_ptr, const float* __restrict__ inv_freq_ptr, float mscale,
+    const uint16_t* __restrict__ cos_sin_ptr, const void* __restrict__ inv_freq_ptr, float mscale,
     const uint16_t* __restrict__ q_norm_w, float eps,
     uint16_t* __restrict__ q_out_ptr, int64_t q_out_stride_token, int64_t q_out_stride_head,
     int num_tokens, int HQ,
@@ -105,7 +118,7 @@ extern "C" __global__ void __launch_bounds__(128) qsa_pre_indexer_q_bf16(
 extern "C" __global__ void __launch_bounds__(32) qsa_pre_indexer_k_bf16(
     const uint16_t* __restrict__ k_ptr, int64_t k_stride_token,
     const int64_t* __restrict__ pos_ptr, int64_t pos_stride_axis, int64_t pos_stride_token,
-    const uint16_t* __restrict__ cos_sin_ptr, const float* __restrict__ inv_freq_ptr, float mscale,
+    const uint16_t* __restrict__ cos_sin_ptr, const void* __restrict__ inv_freq_ptr, float mscale,
     const uint16_t* __restrict__ k_norm_w, float eps,
     uint16_t* __restrict__ state_cache_ptr, int64_t sc_stride_blk, int64_t sc_stride_tok,
     const int64_t* __restrict__ state_slots_ptr,

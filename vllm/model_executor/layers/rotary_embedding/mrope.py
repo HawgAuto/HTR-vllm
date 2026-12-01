@@ -354,8 +354,11 @@ class MRotaryEmbedding(RotaryEmbeddingBase):
             init_cache=not self.table_free,
         )
         if self.table_free:
-            inv_f = self._compute_inv_freq(base).to(torch.float32)
+            inv_f64 = self._compute_inv_freq(base).to(torch.float64)
+            inv_f = inv_f64.to(torch.float32)
+            inv_f_turns = inv_f64 / (2.0 * 3.14159265358979323846)
             self.register_buffer("inv_freq", inv_f, persistent=False)
+            self.register_buffer("inv_freq_div_2pi", inv_f_turns, persistent=False)
             self.cos_sin_cache = None
             self.cos_sin_cache_bf16 = None
 
