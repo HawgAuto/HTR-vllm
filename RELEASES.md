@@ -1,11 +1,11 @@
 # vLLM HTR release history
 
-## v0.3.0 — The Big Three Release (Qwen3.8 Wave 1–9 RDNA 3.5 Overhaul + ERNIE-5.5 v3 Baidu Defaults & All-K3 `draft-k3/`)
+## v0.3.0 — The Big Three Release (Qwen3.8 Wave 1–9 RDNA 3.5 Overhaul + ERNIE-5.5 v3 Baidu Defaults)
 
 - **Image:** `ghcr.io/hawgauto/vllm-htr@sha256:ab797be6cca6d85c6d17064a4b0688895d6934487eff89f7b20b5c5abc410553` (aliases `ghcr.io/hawgauto/vllm-htr:v0.3.0`, `:latest`)
 - **Coordinated ecosystem:** [HTR v0.3.0](https://github.com/HawgAuto/HTR/releases/tag/v0.3.0) + [ERNIE-5.5-Flash-Preview-HTR v3](https://huggingface.co/hstolte/ERNIE-5.5-Flash-Preview-HTR) + [Qwen3.8-Flash-Next-HTR](https://huggingface.co/hstolte/Qwen3.8-Flash-Next-HTR).
 - **Qwen3.8 Wave 1–9 (`1M KV8 + MTP-3 + mbt=4096, AITER=0, 4/4 needles PASS`):** Idle / post-107K GTT `84.98 -> 82.72 / 82.41 GiB` (`-2.27 / -2.57 GiB`), prefill `+8.1%` to `+13.0%` (`1,080–1,121 tok/s`), decode `+4.2%` to `+30.6%` (`66.48 tok/s` @ 20K, `62.00 tok/s` @ 107K), `c=4x6.2K` wall `-8.0%`, pure `c=4` decode `106.95 sum_dc / 92.62 agg_wall tok/s`.
-- **ERNIE-5.5 v3:** Preserves `111.83 GiB` 1M NVFP4 GTT (`v0.2.13` lean pass), updates `htr_runtime/serve_ernie55.sh` to `1M NVFP4` + Baidu published sampling defaults (`temperature=1.0, top_p=0.95, do_sample=true`, dropping `v1` override) + `DRAFT_SUBDIR=draft-k3` support for `v3`'s All-K3 DSpark drafter (`7.39 GiB`).
+- **ERNIE-5.5 v3:** Preserves `111.87 GiB` 1M NVFP4 GTT (`v0.2.13` lean pass), updates `htr_runtime/serve_ernie55.sh` to `1M NVFP4` + Baidu published sampling defaults (`temperature=1.0, top_p=0.95, do_sample=true`, dropping `v1` override), verified at `34.44 tok/s` live decode with the bundled `5.14 GiB` K2 DSpark drafter (`draft/`).
 - **Details:** [htr_runtime/releases/v0.3.0/README.md](htr_runtime/releases/v0.3.0/README.md)
 
 ## v0.2.13 — 1M NVFP4 GTT Cut from 114.68 GiB (`v0.2.8`) to 111.83 GiB (`-4.78 GiB` Total Footprint, `6.2×` Headroom)

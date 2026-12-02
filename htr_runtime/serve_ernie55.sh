@@ -2,7 +2,6 @@
 # Production launcher for ERNIE-5.5-Flash-Preview-HTR v3 on AMD Strix Halo (gfx1151, 128GB).
 # Usage:
 #   MODE=dspark5  ./serve_ernie55.sh                   # Default: 43L + 3L K=2 DSpark (draft/, num_spec=5)
-#   DRAFT_SUBDIR=draft-k3 MODE=dspark5 ./serve_ernie55.sh  # NEW v3 All-K3 DSpark drafter (draft-k3/, 7.39 GiB)
 #   MODE=adaptive ./serve_ernie55.sh                   # 43L + 3L DSpark (num_spec=7 + confidence_head adaptive verification)
 #   MODE=dspark4  ./serve_ernie55.sh                   # 43L + 3L DSpark (num_spec=4, fastest prose)
 #   MODE=dspark7  ./serve_ernie55.sh                   # 43L + 3L DSpark (num_spec=7, peak burst)
@@ -19,7 +18,6 @@ set -euo pipefail
 
 IMAGE="${IMAGE:-ghcr.io/hawgauto/vllm-htr:v0.3.0}"
 MODEL="${MODEL:-/home/hawg/models/ERNIE-5.5-Flash-Preview-HTR}"
-DRAFT_SUBDIR="${DRAFT_SUBDIR:-draft}"
 WORKSPACE="${WORKSPACE:-/home/hawg/vllm-htr-ernie55-workspace}"
 MODE="${MODE:-dspark5}"
 PORT="${PORT:-8000}"
@@ -56,19 +54,19 @@ MEM_ARGS=(--kv-cache-dtype "${KV_DTYPE}" --kv-cache-memory-bytes "${KV_MEM}")
 CG_SIZES=""
 case "$MODE" in
   dspark5)
-    SPEC_ARGS=(--speculative-config "{\"method\":\"dspark\",\"model\":\"${MODEL}/${DRAFT_SUBDIR}\",\"num_speculative_tokens\":5,\"draft_sample_method\":\"probabilistic\"}")
+    SPEC_ARGS=(--speculative-config "{\"method\":\"dspark\",\"model\":\"${MODEL}/draft\",\"num_speculative_tokens\":5,\"draft_sample_method\":\"probabilistic\"}")
     CG_SIZES="[1,5,6]"
     ;;
   adaptive)
-    SPEC_ARGS=(--speculative-config "{\"method\":\"dspark\",\"model\":\"${MODEL}/${DRAFT_SUBDIR}\",\"num_speculative_tokens\":7,\"draft_sample_method\":\"probabilistic\",\"enable_adaptive_verification\":true}")
+    SPEC_ARGS=(--speculative-config "{\"method\":\"dspark\",\"model\":\"${MODEL}/draft\",\"num_speculative_tokens\":7,\"draft_sample_method\":\"probabilistic\",\"enable_adaptive_verification\":true}")
     CG_SIZES="[1,2,3,4,5,6,7,8]"
     ;;
   dspark4)
-    SPEC_ARGS=(--speculative-config "{\"method\":\"dspark\",\"model\":\"${MODEL}/${DRAFT_SUBDIR}\",\"num_speculative_tokens\":4,\"draft_sample_method\":\"probabilistic\"}")
+    SPEC_ARGS=(--speculative-config "{\"method\":\"dspark\",\"model\":\"${MODEL}/draft\",\"num_speculative_tokens\":4,\"draft_sample_method\":\"probabilistic\"}")
     CG_SIZES="[1,4,5]"
     ;;
   dspark7)
-    SPEC_ARGS=(--speculative-config "{\"method\":\"dspark\",\"model\":\"${MODEL}/${DRAFT_SUBDIR}\",\"num_speculative_tokens\":7,\"draft_sample_method\":\"probabilistic\"}")
+    SPEC_ARGS=(--speculative-config "{\"method\":\"dspark\",\"model\":\"${MODEL}/draft\",\"num_speculative_tokens\":7,\"draft_sample_method\":\"probabilistic\"}")
     CG_SIZES="[1,7,8]"
     ;;
   target)
@@ -83,7 +81,7 @@ case "$MODE" in
     ;;
 esac
 
-echo "=== Launching ERNIE-5.5-HTR v3 (MODE=${MODE}, DRAFT=${DRAFT_SUBDIR}, IMAGE=${IMAGE}, MEM=${MEM_LIMIT}, PORT=${PORT}) ==="
+echo "=== Launching ERNIE-5.5-HTR v3 (MODE=${MODE}, IMAGE=${IMAGE}, MEM=${MEM_LIMIT}, PORT=${PORT}) ==="
 free -h
 
 exec docker run --rm --name "ernie55_${MODE}" \

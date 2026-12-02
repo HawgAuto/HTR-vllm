@@ -3,7 +3,7 @@
 Unified native HTR serving for **AMD Strix Halo / `gfx1151` (Radeon 8060S, 128 GB unified memory)** — part of **The Big Three v0.3.0 coordinated release**:
 
 1. **[HTR v0.3.0](https://github.com/HawgAuto/HTR/releases/tag/v0.3.0)** — Open-source trellis quantization & Multi-Scale (`2K/4K/8K`) BF16 Self-Gen calibration toolkit (`MaCa`, `softp_sq_blend`, `CurveTQ`).
-2. **[ERNIE-5.5-Flash-Preview-HTR v3](https://huggingface.co/hstolte/ERNIE-5.5-Flash-Preview-HTR)** — 100% True BF16 quantization (`558.4 GiB -> 101.87 GiB`) + dual DSpark 3-layer drafters (`draft/` K2 + NEW `draft-k3/` All-K3).
+2. **[ERNIE-5.5-Flash-Preview-HTR v3](https://huggingface.co/hstolte/ERNIE-5.5-Flash-Preview-HTR)** — 100% True BF16 quantization (`558.4 GiB -> 101.87 GiB`) + bundled 3-layer DSpark drafter (`draft/`, `5.14 GiB` K2).
 3. **`vLLM HTR v0.3.0`** (this repo) — Zero-overlay ROCm/RDNA 3.5 container serving both **[ERNIE-5.5-Flash-Preview-HTR v3](https://huggingface.co/hstolte/ERNIE-5.5-Flash-Preview-HTR)** and **[Qwen3.8-Flash-Next-HTR](https://huggingface.co/hstolte/Qwen3.8-Flash-Next-HTR)**.
 
 [v0.3.0 release notes](htr_runtime/releases/v0.3.0/README.md) · [Serving guide](htr_runtime/docs/optimized-serving.md) · [Release history](RELEASES.md)
@@ -22,10 +22,10 @@ Verified E2E Gate #9 (`1M int8_per_token_head KV + MTP-3 + mbt=4096, AITER=0, 4/
 - **Prefill (`20K` / `52K` / `107K`):** `992–1,062` -> **`1,080–1,121 tok/s`** (**`+8.1%` to `+13.0%`**) via XOR-swizzled `qsa_tau_v5_kv8_i8` (`-60.5 ms/12L`, `1.294x`), 3-bucket persistent `hpf5_v2_moe_prefill` (`-32 to -67 ms/48L`), fused QSA `o_proj` `sigmoid_mul_linear` (`1.52x` @ `T=4096`), and upgraded GDN/QSA/HC AOT Wave32 kernels (`0` spills, `0` scratch, `0` `v_div`).
 - **Decode & Multi-seq (`c=1` / `c=4`):** Greedy `48.69 -> 51.12`, 20K `63.20 -> 66.48`, **52K `50.08 -> 60.37` (`+20.5%`)**, **107K `47.49 -> 62.00 tok/s` (`+30.6%`)**; `c=4x6.2K` wall **`-8.0%`** (`29.32 -> 26.99 s`); pure `c=4` decode **`106.95 sum_dc / 92.62 agg_wall tok/s`**.
 
-### 2. ERNIE-5.5-Flash-Preview-HTR v3 — Baidu Published Defaults & All-K3 `draft-k3/`
+### 2. ERNIE-5.5-Flash-Preview-HTR v3 — Baidu Published Defaults & Lean 1M NVFP4
 - **Preserves `v0.2.13` `1M NVFP4` footprint:** **`111.83 GiB` GTT** (`-4.78 GiB` total footprint vs `v0.2.8`, `5.8 GiB` host RAM free, `0.50%` idle CPU, 100% table-free RoPE, all 8 ERNIE Wave32 `.so` / `686` kernels intact).
 - **Baidu published sampling defaults:** `htr_runtime/serve_ernie55.sh` drops the `v1` `--override-generation-config` loop-prevention profile and runs `ERNIE-5.5 v3` natively on Baidu's `generation_config.json` (`temperature=1.0`, `top_p=0.95`, `do_sample=true`) at `1M NVFP4` by default.
-- **Drop-in All-K3 DSpark drafter (`DRAFT_SUBDIR=draft-k3`):** One env switch selects either `draft/` (`K2`, `5.14 GiB`) or `v3`'s new All-K3 3-layer DSpark drafter (`draft-k3/`, `7.39 GiB`, `+2.25 GiB` fitting cleanly inside the `-4.78 GiB` GTT headroom).
+- **Live `v3` DSpark-5 verified:** `34.44 tok/s` aggregate decode (`3.08` tok/step) with `draft/` (`5.14 GiB` K2) at `111.87 GiB` idle GTT on `1M NVFP4`.
 
 Full details: [v0.3.0 Release Notes](htr_runtime/releases/v0.3.0/README.md) · [GitHub Release `htr-v0.3.0`](https://github.com/HawgAuto/vllm-htr/releases/tag/htr-v0.3.0).
 

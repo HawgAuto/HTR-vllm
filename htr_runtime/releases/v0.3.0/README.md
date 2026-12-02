@@ -2,8 +2,8 @@
 
 Coordinated release uniting **The Big Three** for 128 GB AMD Strix Halo (`gfx1151`, Radeon 8060S):
 1. **[HTR v0.3.0](https://github.com/HawgAuto/HTR/releases/tag/v0.3.0)** — Open-source trellis quantization & Multi-Scale (`2K/4K/8K`) BF16 Self-Gen calibration toolkit (`MaCa`, `softp_sq_blend`, `CurveTQ`).
-2. **[ERNIE-5.5-Flash-Preview-HTR v3](https://huggingface.co/hstolte/ERNIE-5.5-Flash-Preview-HTR)** — Flagship `HTR v0.3.0` quantization (`558.4 GiB -> 101.87 GiB`, `-18.2%` expert proxy error vs `v2`) with dual 3-layer DSpark drafters (`draft/` K2 `5.14 GiB` + NEW `draft-k3/` All-K3 `7.39 GiB`).
-3. **`vLLM HTR v0.3.0`** (this release) — Unified zero-overlay ROCm/RDNA 3.5 serving runtime uniting **Qwen3.8 Wave 1–9 kernel engineering** and **ERNIE-5.5 v3 Baidu-default / `draft-k3` serving**.
+2. **[ERNIE-5.5-Flash-Preview-HTR v3](https://huggingface.co/hstolte/ERNIE-5.5-Flash-Preview-HTR)** — Flagship `HTR v0.3.0` quantization (`558.4 GiB -> 101.87 GiB`, `-18.2%` expert proxy error vs `v2`) with bundled 3-layer DSpark drafter (`draft/`, `5.14 GiB` K2).
+3. **`vLLM HTR v0.3.0`** (this release) — Unified zero-overlay ROCm/RDNA 3.5 serving runtime uniting **Qwen3.8 Wave 1–9 kernel engineering** and **ERNIE-5.5 v3 Baidu-default 1M NVFP4 serving**.
 
 ## Immutable Container Image
 
@@ -32,11 +32,11 @@ Key baked kernels & runtime upgrades (all `gfx1151` Wave32, `0` spills, `0` scra
 - **Prefill:** `qsa_tau_v5_kv8_i8` (v5c XOR-swizzled V transpose + WMMA overlap, `-60.5 ms/12L`, `1.294x`), `hpf5_v2_moe_prefill` (v38 3-bucket adaptive wave planner + persistent SGPR work-queue + `NT_Y=1` MALL hygiene, `-32 to -67 ms/48L`), fused QSA `o_proj` `sigmoid_mul_linear` prologue (`1.52x` @ `T=4096`), upgraded GDN/conv1d/QSA-indexer/HyperConnection AOT kernels.
 - **Decode & Multi-seq:** `K5_UNSPLIT_DECODE` unlocked at `M=2..4`, fused MoE router (`htr_moe_router_fused`), BF16 GEMV + `fold_finish`, `K=4 lm_head` (`htr_lmhead_k4_v30`), W4A16 MTP MoE decode (`moe_w4a16_decode_v27`), `htr_mtp_ddn_v2`, `HTR_QSA_FUSED_DRAFT=1`, `qsa_decode_union_kv8`, and `htr_moe_k6_shx`.
 
-## 2. ERNIE-5.5-Flash-Preview-HTR v3 — Baidu Defaults & All-K3 `draft-k3/`
+## 2. ERNIE-5.5-Flash-Preview-HTR v3 — Baidu Defaults & Lean 1M NVFP4
 
 - **Preserves `v0.2.13` `1M NVFP4` unified-memory footprint:** **`111.83 GiB` GTT** (`-4.78 GiB` total footprint vs `v0.2.8`, `5.8 GiB` host RAM free, `0.50%` idle CPU, 100% table-free RoPE, all 8 ERNIE Wave32 `.so` / 686 kernels verified).
 - **Baidu published sampling defaults baked into `htr_runtime/serve_ernie55.sh`:** Drops the `v1` `--override-generation-config` loop-prevention override so `ERNIE-5.5-Flash-Preview-HTR v3` runs natively on Baidu's `generation_config.json` (`temperature=1.0`, `top_p=0.95`, `do_sample=true`).
-- **Drop-in All-K3 DSpark drafter (`DRAFT_SUBDIR=draft-k3`):** `serve_ernie55.sh` supports selecting either the default K2 drafter (`draft/`, `5.14 GiB`) or `v3`'s new All-K3 3-layer DSpark drafter (`draft-k3/`, `7.39 GiB`, `+2.25 GiB` fitting cleanly inside the `-4.78 GiB` GTT headroom at 1M NVFP4).
+- **Live `v3` DSpark-5 verified:** `34.44 tok/s` aggregate decode (`3.08` tok/step) with the bundled `5.14 GiB` K2 drafter (`draft/`) at `111.87 GiB` idle GTT on `1M NVFP4`.
 
 ## Verification
 - Built from `ghcr.io/hawgauto/vllm-htr:v0.2.13` via `htr_runtime/Dockerfile.v0.3.0`.
