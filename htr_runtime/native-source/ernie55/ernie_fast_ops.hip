@@ -2664,13 +2664,82 @@ __global__ __launch_bounds__(128) void k_dsa_q_absorb_cat(
   }
 }
 
+
+template <int M_CAP>
+__global__ __launch_bounds__(128) void k_dsa_q_absorb_cat_big(
+    const uint16_t* __restrict__ q_nope,
+    const uint16_t* __restrict__ q_pe,
+    const uint16_t* __restrict__ w_uk_rm,
+    uint16_t* __restrict__ q_abs_out,
+    int64_t qn_s0, int64_t qn_s1, int64_t qp_s0, int64_t qp_s1, int mr) {
+  static_assert(M_CAP == 12 || M_CAP == 16 || M_CAP == 24);
+  constexpr int NPASS = (M_CAP + 7) / 8;
+  const int h = blockIdx.x, nb = blockIdx.y, tid = threadIdx.x;
+  const int hw = tid >> 4, l16 = tid & 15;
+  const int n_base = nb * 32 + hw * 4;
+  const uint16_t* w_head = w_uk_rm + (int64_t)h * (512 * 128) + (int64_t)n_base * 128 + l16 * 8;
+  const u4v w_pf[4] = {
+    __builtin_nontemporal_load(reinterpret_cast<const u4va*>(w_head)),
+    __builtin_nontemporal_load(reinterpret_cast<const u4va*>(w_head + 128)),
+    __builtin_nontemporal_load(reinterpret_cast<const u4va*>(w_head + 256)),
+    __builtin_nontemporal_load(reinterpret_cast<const u4va*>(w_head + 384)),
+  };
+  __shared__ __attribute__((aligned(16))) u4v s_qn[M_CAP][16];
+  for (int r = hw; r < mr; r += 8) {
+    s_qn[r][l16] = *reinterpret_cast<const u4va*>(q_nope + (int64_t)r * qn_s0 + (int64_t)h * qn_s1 + l16 * 8);
+  }
+  __syncthreads();
+  auto do_pass = [&]<int R0, int RP>() {
+    u4v x[RP];
+#pragma unroll
+    for (int k = 0; k < RP; ++k) {
+      const int rr = (R0 + k < mr) ? (R0 + k) : (mr - 1);
+      x[k] = s_qn[rr][l16];
+    }
+#pragma unroll
+    for (int ni = 0; ni < 4; ++ni) {
+      const int n = n_base + ni;
+      const u4v wraw = w_pf[ni];
+      float a0[RP], a1[RP];
+#pragma unroll
+      for (int k = 0; k < RP; ++k) { a0[k] = 0.0f; a1[k] = 0.0f; }
+      if constexpr (RP > 0) BF16_DUAL_DOT2_8_PIN(a0[0], a1[0], wraw, x[0], "v16", "v17");
+      if constexpr (RP > 1) BF16_DUAL_DOT2_8_PIN(a0[1], a1[1], wraw, x[1], "v18", "v19");
+      if constexpr (RP > 2) BF16_DUAL_DOT2_8_PIN(a0[2], a1[2], wraw, x[2], "v20", "v21");
+      if constexpr (RP > 3) BF16_DUAL_DOT2_8_PIN(a0[3], a1[3], wraw, x[3], "v22", "v23");
+      if constexpr (RP > 4) BF16_DUAL_DOT2_8_PIN(a0[4], a1[4], wraw, x[4], "v24", "v25");
+      if constexpr (RP > 5) BF16_DUAL_DOT2_8_PIN(a0[5], a1[5], wraw, x[5], "v26", "v27");
+      if constexpr (RP > 6) BF16_DUAL_DOT2_8_PIN(a0[6], a1[6], wraw, x[6], "v28", "v29");
+      if constexpr (RP > 7) BF16_DUAL_DOT2_8_PIN(a0[7], a1[7], wraw, x[7], "v30", "v31");
+#pragma unroll
+      for (int k = 0; k < RP; ++k) {
+        if (R0 + k < mr) {
+          float acc = a0[k] + a1[k];
+          acc += shx_f<8>(acc); acc += shx_f<4>(acc); acc += shx_f<2>(acc); acc += shx_f<1>(acc);
+          if (l16 == 0) {
+            q_abs_out[((int64_t)(R0 + k) * 64 + h) * 576 + n] = f32_to_bf16_rne(acc);
+          }
+        }
+      }
+    }
+  };
+  do_pass.template operator()<0, 8>();
+  if constexpr (M_CAP > 8)  do_pass.template operator()<8, (M_CAP > 16 ? 8 : M_CAP - 8)>();
+  if constexpr (M_CAP > 16) do_pass.template operator()<16, M_CAP - 16>();
+  if (nb == 0 && tid < 64) {
+    for (int r = 0; r < mr; ++r) {
+      q_abs_out[((int64_t)r * 64 + h) * 576 + 512 + tid] = q_pe[(int64_t)r * qp_s0 + (int64_t)h * qp_s1 + tid];
+    }
+  }
+}
+
 torch::Tensor ernie_dsa_q_absorb_cat(torch::Tensor q_nope, torch::Tensor q_pe, torch::Tensor w_uk_rm) {
   TORCH_CHECK(q_nope.is_cuda() && q_pe.is_cuda() && w_uk_rm.is_cuda());
   TORCH_CHECK(q_nope.dim() == 3 && q_nope.size(1) == 64 && q_nope.size(2) == 128 && q_nope.stride(2) == 1);
   TORCH_CHECK(q_pe.dim() == 3 && q_pe.size(1) == 64 && q_pe.size(2) == 64 && q_pe.stride(2) == 1);
   TORCH_CHECK(w_uk_rm.is_contiguous() && w_uk_rm.dim() == 3 && w_uk_rm.size(0) == 64 && w_uk_rm.size(1) == 512 && w_uk_rm.size(2) == 128);
   const int T = (int)q_nope.size(0);
-  TORCH_CHECK(T >= 1 && T <= 8);
+  TORCH_CHECK(T >= 1 && T <= 24);
   auto out = torch::empty({T, 64, 576}, q_nope.options());
   auto st = c10::hip::getCurrentHIPStream().stream();
   const dim3 grid(64, 16);
@@ -2687,7 +2756,13 @@ torch::Tensor ernie_dsa_q_absorb_cat(torch::Tensor q_nope, torch::Tensor q_pe, t
     case 6: hipLaunchKernelGGL((k_dsa_q_absorb_cat<6>), grid, dim3(128), 0, st, qnp, qpp, wp, op, q_nope.stride(0), q_nope.stride(1), q_pe.stride(0), q_pe.stride(1)); break;
     case 7: hipLaunchKernelGGL((k_dsa_q_absorb_cat<7>), grid, dim3(128), 0, st, qnp, qpp, wp, op, q_nope.stride(0), q_nope.stride(1), q_pe.stride(0), q_pe.stride(1)); break;
     case 8: hipLaunchKernelGGL((k_dsa_q_absorb_cat<8>), grid, dim3(128), 0, st, qnp, qpp, wp, op, q_nope.stride(0), q_nope.stride(1), q_pe.stride(0), q_pe.stride(1)); break;
-    default: TORCH_CHECK(false, "T must be 1..8");
+    case 9: case 10: case 11: case 12:
+      hipLaunchKernelGGL((k_dsa_q_absorb_cat_big<12>), grid, dim3(128), 0, st, qnp, qpp, wp, op, q_nope.stride(0), q_nope.stride(1), q_pe.stride(0), q_pe.stride(1), T); break;
+    case 13: case 14: case 15: case 16:
+      hipLaunchKernelGGL((k_dsa_q_absorb_cat_big<16>), grid, dim3(128), 0, st, qnp, qpp, wp, op, q_nope.stride(0), q_nope.stride(1), q_pe.stride(0), q_pe.stride(1), T); break;
+    case 17: case 18: case 19: case 20: case 21: case 22: case 23: case 24:
+      hipLaunchKernelGGL((k_dsa_q_absorb_cat_big<24>), grid, dim3(128), 0, st, qnp, qpp, wp, op, q_nope.stride(0), q_nope.stride(1), q_pe.stride(0), q_pe.stride(1), T); break;
+    default: TORCH_CHECK(false, "T must be 1..24");
   }
   return out;
 }
@@ -2757,13 +2832,77 @@ __global__ __launch_bounds__(128) void k_dsa_uv_proj(
 #undef DSA_UV_STEP
 }
 
+
+template <int M_CAP>
+__global__ __launch_bounds__(128) void k_dsa_uv_proj_big(
+    const uint16_t* __restrict__ attn_latent,
+    const uint16_t* __restrict__ w_uv_rm,
+    uint16_t* __restrict__ out_ptr,
+    int64_t a_s0, int64_t a_s1, int64_t o_s0, int64_t o_s1, int mr) {
+  static_assert(M_CAP == 12 || M_CAP == 16 || M_CAP == 24);
+  constexpr int NPASS = (M_CAP + 7) / 8;
+  __shared__ __attribute__((aligned(16))) uint32_t s_x[M_CAP][256];
+  const int h = blockIdx.x, nb = blockIdx.y, tid = threadIdx.x;
+  const int wave = tid >> 5, lane = tid & 31;
+  for (int r = 0; r < mr; ++r) {
+    const uint32_t* src32 = reinterpret_cast<const uint32_t*>(attn_latent + (int64_t)r * a_s0 + (int64_t)h * a_s1);
+    s_x[r][tid]       = src32[tid];
+    s_x[r][tid + 128] = src32[tid + 128];
+  }
+  __syncthreads();
+  const int n_base = nb * 16 + wave * 4;
+  const uint16_t* w_base = w_uv_rm + (int64_t)h * (128 * 512) + (int64_t)n_base * 512 + lane * 8;
+  u4v w0_cur = __builtin_nontemporal_load(reinterpret_cast<const u4va*>(w_base));
+  u4v w1_cur = __builtin_nontemporal_load(reinterpret_cast<const u4va*>(w_base + 256));
+#pragma unroll
+  for (int ni = 0; ni < 4; ++ni) {
+    u4v w0_nxt = {0u, 0u, 0u, 0u}, w1_nxt = {0u, 0u, 0u, 0u};
+    if (ni < 3) {
+      w0_nxt = __builtin_nontemporal_load(reinterpret_cast<const u4va*>(w_base + (ni + 1) * 512));
+      w1_nxt = __builtin_nontemporal_load(reinterpret_cast<const u4va*>(w_base + (ni + 1) * 512 + 256));
+    }
+    const int n = n_base + ni;
+    auto do_uv_pass = [&]<int R0, int RP>() {
+      float a0[RP], a1[RP];
+#pragma unroll
+      for (int k = 0; k < RP; ++k) { a0[k] = 0.0f; a1[k] = 0.0f; }
+#define _DUV_B(KK, R0R, R1R) \
+      if constexpr (RP > (KK)) { \
+        const int rr = (R0 + (KK) < mr) ? (R0 + (KK)) : (mr - 1); \
+        const u4v x0 = *reinterpret_cast<const u4v*>(&s_x[rr][lane * 4]); \
+        BF16_DUAL_DOT2_8_PIN(a0[KK], a1[KK], w0_cur, x0, R0R, R1R); \
+        const u4v x1 = *reinterpret_cast<const u4v*>(&s_x[rr][128 + lane * 4]); \
+        BF16_DUAL_DOT2_8_PIN(a0[KK], a1[KK], w1_cur, x1, R0R, R1R); \
+      }
+      _DUV_B(0, "v16", "v17"); _DUV_B(1, "v18", "v19");
+      _DUV_B(2, "v20", "v21"); _DUV_B(3, "v22", "v23");
+      _DUV_B(4, "v24", "v25"); _DUV_B(5, "v26", "v27");
+      _DUV_B(6, "v28", "v29"); _DUV_B(7, "v30", "v31");
+#undef _DUV_B
+#pragma unroll
+      for (int k = 0; k < RP; ++k) {
+        if (R0 + k < mr) {
+          float acc = a0[k] + a1[k];
+          acc += shx_f<16>(acc); acc += shx_f<8>(acc); acc += shx_f<4>(acc); acc += shx_f<2>(acc); acc += shx_f<1>(acc);
+          if (lane == 0) out_ptr[(int64_t)(R0 + k) * o_s0 + (int64_t)h * o_s1 + n] = f32_to_bf16_rne(acc);
+        }
+      }
+    };
+    do_uv_pass.template operator()<0, 8>();
+    if constexpr (M_CAP > 8)  do_uv_pass.template operator()<8, (M_CAP > 16 ? 8 : M_CAP - 8)>();
+    if constexpr (M_CAP > 16) do_uv_pass.template operator()<16, M_CAP - 16>();
+    w0_cur = w0_nxt;
+    w1_cur = w1_nxt;
+  }
+}
+
 void ernie_dsa_uv_proj(torch::Tensor attn_latent, torch::Tensor w_uv_rm, torch::Tensor out) {
   TORCH_CHECK(attn_latent.is_cuda() && w_uv_rm.is_cuda() && out.is_cuda());
   TORCH_CHECK(attn_latent.dim() == 3 && attn_latent.size(1) == 64 && attn_latent.size(2) == 512 && attn_latent.stride(2) == 1);
   TORCH_CHECK(w_uv_rm.is_contiguous() && w_uv_rm.dim() == 3 && w_uv_rm.size(0) == 64 && w_uv_rm.size(1) == 128 && w_uv_rm.size(2) == 512);
   TORCH_CHECK(out.dim() == 3 && out.size(1) == 64 && out.size(2) == 128 && out.stride(2) == 1);
   const int T = (int)attn_latent.size(0);
-  TORCH_CHECK(T >= 1 && T <= 8);
+  TORCH_CHECK(T >= 1 && T <= 24);
   auto st = c10::hip::getCurrentHIPStream().stream();
   const dim3 grid(64, 8);
   const uint16_t* ap = reinterpret_cast<const uint16_t*>(attn_latent.data_ptr());
@@ -2778,7 +2917,13 @@ void ernie_dsa_uv_proj(torch::Tensor attn_latent, torch::Tensor w_uv_rm, torch::
     case 6: hipLaunchKernelGGL((k_dsa_uv_proj<6>), grid, dim3(128), 0, st, ap, wp, op, attn_latent.stride(0), attn_latent.stride(1), out.stride(0), out.stride(1)); break;
     case 7: hipLaunchKernelGGL((k_dsa_uv_proj<7>), grid, dim3(128), 0, st, ap, wp, op, attn_latent.stride(0), attn_latent.stride(1), out.stride(0), out.stride(1)); break;
     case 8: hipLaunchKernelGGL((k_dsa_uv_proj<8>), grid, dim3(128), 0, st, ap, wp, op, attn_latent.stride(0), attn_latent.stride(1), out.stride(0), out.stride(1)); break;
-    default: TORCH_CHECK(false, "T must be 1..8");
+    case 9: case 10: case 11: case 12:
+      hipLaunchKernelGGL((k_dsa_uv_proj_big<12>), grid, dim3(128), 0, st, ap, wp, op, attn_latent.stride(0), attn_latent.stride(1), out.stride(0), out.stride(1), T); break;
+    case 13: case 14: case 15: case 16:
+      hipLaunchKernelGGL((k_dsa_uv_proj_big<16>), grid, dim3(128), 0, st, ap, wp, op, attn_latent.stride(0), attn_latent.stride(1), out.stride(0), out.stride(1), T); break;
+    case 17: case 18: case 19: case 20: case 21: case 22: case 23: case 24:
+      hipLaunchKernelGGL((k_dsa_uv_proj_big<24>), grid, dim3(128), 0, st, ap, wp, op, attn_latent.stride(0), attn_latent.stride(1), out.stride(0), out.stride(1), T); break;
+    default: TORCH_CHECK(false, "T must be 1..24");
   }
 }
 
@@ -4865,6 +5010,593 @@ void ernie_rope_qk64_tf(
   }
 }
 
+
+// ================================================================== 31: Zero-JIT Native HIP prepare_dflash_inputs
+// Exact 1:1 port of vllm's Triton _prepare_dflash_inputs_kernel (CP_SIZE == 1), PLUS copies
+// request top_k / top_p into DSpark's static _q38_topk / _q38_topp buffers in the EXACT SAME launch!
+// Eliminates mid-inference Triton JIT stalls AND fixes disconnected ERNIE_DSPARK_DRAFT_FILTER!
+__global__ __launch_bounds__(256) void k_prepare_dflash_inputs_v31(
+    int32_t* __restrict__ out_input_ids,
+    int64_t* __restrict__ out_query_positions,
+    bool*    __restrict__ out_is_padding,
+    int32_t* __restrict__ out_query_start_loc,
+    int32_t* __restrict__ out_seq_lens,
+    int64_t* __restrict__ out_query_slot_mapping,
+    int64_t* __restrict__ out_context_positions,
+    int64_t* __restrict__ out_context_slot_mapping,
+    int64_t* __restrict__ out_sample_indices,
+    int64_t* __restrict__ out_sample_pos,
+    int32_t* __restrict__ out_sample_idx_mapping,
+    float*   __restrict__ out_temperature,
+    int64_t* __restrict__ out_seeds,
+    int32_t* __restrict__ out_topk,           // nullable
+    float*   __restrict__ out_topp,           // nullable
+    const int64_t* __restrict__ target_positions,
+    const int32_t* __restrict__ target_query_start_loc,
+    const int32_t* __restrict__ idx_mapping,
+    const int64_t* __restrict__ last_sampled,
+    const int32_t* __restrict__ next_prefill_tokens,
+    const int32_t* __restrict__ num_sampled_arr,
+    const int32_t* __restrict__ num_rejected_arr,
+    const float*   __restrict__ in_temperature,
+    const int64_t* __restrict__ in_seeds,
+    const int32_t* __restrict__ in_topk,      // nullable
+    const float*   __restrict__ in_topp,      // nullable
+    const int32_t* __restrict__ block_table,
+    int block_table_stride,
+    int parallel_drafting_token_id,
+    int block_size, int bs_shift,
+    int num_query_per_req,
+    int num_speculative_steps,
+    int max_num_reqs,
+    int max_num_tokens,
+    int max_model_len,
+    int num_reqs,
+    int sample_from_anchor,
+    int64_t pad_slot_id,
+    int out_topk_cap) {
+  const int req_idx = (int)blockIdx.x;
+  const int block_idx = (int)blockIdx.y;
+  const int tid = (int)threadIdx.x;
+  if (req_idx >= num_reqs) return;
+
+  const int req_state_idx = idx_mapping[req_idx];
+  const int ctx_start = target_query_start_loc[req_idx];
+  const int ctx_end   = target_query_start_loc[req_idx + 1];
+  const int num_ctx   = ctx_end - ctx_start;
+  const int num_rej   = num_rejected_arr[req_idx];
+  const int valid_ctx_end = ctx_end - num_rej;
+  const int num_valid_ctx = valid_ctx_end - ctx_start;
+  const int n_samp = num_sampled_arr[req_idx];
+  const int bonus_token = (n_samp > 0) ? last_sampled[req_state_idx] : next_prefill_tokens[req_state_idx];
+  const int last_valid_pos = target_positions[valid_ctx_end - 1];
+  const int query_base = req_idx * num_query_per_req;
+  const int bs_mask = (bs_shift >= 0) ? ((1 << bs_shift) - 1) : 0;
+
+  const int j = block_idx * 256 + tid;
+  const bool is_ctx = (j < num_ctx);
+  const bool is_valid_ctx = (j < num_valid_ctx);
+  const bool is_query = (j >= num_valid_ctx) && (j < num_valid_ctx + num_query_per_req);
+  const int query_off = j - num_valid_ctx;
+
+  if (is_ctx) {
+    int ctx_pos = 0;
+    int64_t ctx_slot = pad_slot_id;
+    if (is_valid_ctx) {
+      ctx_pos = target_positions[ctx_start + j];
+      int bnum = (bs_shift >= 0) ? (ctx_pos >> bs_shift) : (ctx_pos / block_size);
+      int boff = (bs_shift >= 0) ? (ctx_pos & bs_mask)   : (ctx_pos - bnum * block_size);
+      if (bnum >= block_table_stride) bnum = block_table_stride - 1;
+      int64_t bid = (int64_t)block_table[(int64_t)req_idx * block_table_stride + bnum];
+      if (bid != 0) {
+        ctx_slot = bid * (int64_t)block_size + (int64_t)boff;
+      }
+    }
+    out_context_positions[ctx_start + j] = ctx_pos;
+    out_context_slot_mapping[ctx_start + j] = ctx_slot;
+  }
+
+  if (is_query) {
+    const int query_pos = last_valid_pos + 1 + query_off;
+    const int query_idx = query_base + query_off;
+    const int input_id  = (query_off == 0) ? bonus_token : parallel_drafting_token_id;
+    int qbnum = (bs_shift >= 0) ? (query_pos >> bs_shift) : (query_pos / block_size);
+    int qboff = (bs_shift >= 0) ? (query_pos & bs_mask)   : (query_pos - qbnum * block_size);
+    if (qbnum >= block_table_stride) qbnum = block_table_stride - 1;
+    int64_t qbid = (int64_t)block_table[(int64_t)req_idx * block_table_stride + qbnum];
+    int64_t q_slot = (qbid != 0) ? (qbid * (int64_t)block_size + (int64_t)qboff) : pad_slot_id;
+
+    out_input_ids[query_idx] = input_id;
+    out_is_padding[query_idx] = false;
+    out_query_positions[query_idx] = (query_pos < max_model_len - 1) ? query_pos : (max_model_len - 1);
+    out_query_slot_mapping[query_idx] = q_slot;
+
+    const int sample_off = sample_from_anchor ? 0 : 1;
+    if (query_off >= sample_off) {
+      const int sample_idx = req_idx * num_speculative_steps + (query_off - sample_off);
+      const int64_t spos = sample_from_anchor ? (int64_t)(query_pos + 1) : (int64_t)query_pos;
+      out_sample_indices[sample_idx] = query_idx;
+      out_sample_pos[sample_idx] = spos;
+      out_sample_idx_mapping[sample_idx] = req_state_idx;
+    }
+  }
+
+  if (block_idx == 0) {
+    if (tid == 0) {
+      out_query_start_loc[req_idx] = query_base;
+      int slen = last_valid_pos + 1 + num_query_per_req;
+      out_seq_lens[req_idx] = (slen < max_model_len) ? slen : max_model_len;
+      out_temperature[req_state_idx] = in_temperature[req_state_idx];
+      out_seeds[req_state_idx] = in_seeds[req_state_idx];
+      if (out_topk != nullptr && in_topk != nullptr && req_state_idx >= 0 && req_state_idx < out_topk_cap) {
+        out_topk[req_state_idx] = in_topk[req_state_idx];
+      }
+      if (out_topp != nullptr && in_topp != nullptr && req_state_idx >= 0 && req_state_idx < out_topk_cap) {
+        out_topp[req_state_idx] = in_topp[req_state_idx];
+      }
+    }
+    if (req_idx == num_reqs - 1) {
+      const int last_query_end = num_reqs * num_query_per_req;
+      for (int i = num_reqs + tid; i <= max_num_reqs; i += 256) {
+        out_query_start_loc[i] = last_query_end;
+      }
+      for (int i = num_reqs + tid; i < max_num_reqs; i += 256) {
+        out_seq_lens[i] = 0;
+      }
+      const int pad_start = num_reqs * num_speculative_steps;
+      const int pad_end   = max_num_reqs * num_speculative_steps;
+      for (int i = pad_start + tid; i < pad_end; i += 256) {
+        out_sample_indices[i] = 0;
+        out_sample_pos[i] = 0;
+        out_sample_idx_mapping[i] = -1;
+      }
+      const int q_pad_start = num_reqs * num_query_per_req;
+      for (int i = q_pad_start + tid; i < max_num_tokens; i += 256) {
+        out_input_ids[i] = 0;
+        out_query_positions[i] = 0;
+        out_is_padding[i] = true;
+        out_query_slot_mapping[i] = pad_slot_id;
+      }
+    }
+  }
+}
+
+void ernie_prepare_dflash_inputs_hip(
+    torch::Tensor out_input_ids,
+    torch::Tensor out_query_positions,
+    torch::Tensor out_is_padding,
+    torch::Tensor out_query_start_loc,
+    torch::Tensor out_seq_lens,
+    torch::Tensor out_query_slot_mapping,
+    torch::Tensor out_context_positions,
+    torch::Tensor out_context_slot_mapping,
+    torch::Tensor out_sample_indices,
+    torch::Tensor out_sample_pos,
+    torch::Tensor out_sample_idx_mapping,
+    torch::Tensor out_temperature,
+    torch::Tensor out_seeds,
+    c10::optional<torch::Tensor> out_topk_opt,
+    c10::optional<torch::Tensor> out_topp_opt,
+    torch::Tensor target_positions,
+    torch::Tensor target_query_start_loc,
+    torch::Tensor idx_mapping,
+    torch::Tensor last_sampled,
+    torch::Tensor next_prefill_tokens,
+    torch::Tensor num_sampled,
+    torch::Tensor num_rejected,
+    torch::Tensor in_temperature,
+    torch::Tensor in_seeds,
+    c10::optional<torch::Tensor> in_topk_opt,
+    c10::optional<torch::Tensor> in_topp_opt,
+    torch::Tensor block_table,
+    int64_t block_size,
+    int64_t parallel_drafting_token_id,
+    int64_t num_query_per_req,
+    int64_t num_speculative_steps,
+    int64_t max_num_reqs,
+    int64_t max_num_tokens,
+    int64_t max_model_len,
+    int64_t num_reqs,
+    int64_t max_tokens_per_req,
+    bool sample_from_anchor,
+    int64_t pad_slot_id) {
+  if (num_reqs <= 0) return;
+  int bs_shift = -1;
+  if (block_size > 0 && (block_size & (block_size - 1)) == 0) {
+    bs_shift = __builtin_ctz((unsigned)block_size);
+  }
+  const int nblk = (int)((max_tokens_per_req + 255) / 256);
+  auto st = c10::hip::getCurrentHIPStream().stream();
+  int32_t* otk = (out_topk_opt.has_value() && out_topk_opt->defined()) ? out_topk_opt->data_ptr<int32_t>() : nullptr;
+  float*   otp = (out_topp_opt.has_value() && out_topp_opt->defined()) ? out_topp_opt->data_ptr<float>() : nullptr;
+  const int32_t* itk = (in_topk_opt.has_value() && in_topk_opt->defined()) ? in_topk_opt->data_ptr<int32_t>() : nullptr;
+  const float*   itp = (in_topp_opt.has_value() && in_topp_opt->defined()) ? in_topp_opt->data_ptr<float>() : nullptr;
+  int cap = (otk != nullptr) ? (int)out_topk_opt->numel() : 0;
+  hipLaunchKernelGGL(
+      k_prepare_dflash_inputs_v31,
+      dim3((unsigned)num_reqs, (unsigned)max(1, nblk)),
+      dim3(256), 0, st,
+      out_input_ids.data_ptr<int32_t>(),
+      out_query_positions.data_ptr<int64_t>(),
+      out_is_padding.data_ptr<bool>(),
+      out_query_start_loc.data_ptr<int32_t>(),
+      out_seq_lens.data_ptr<int32_t>(),
+      out_query_slot_mapping.data_ptr<int64_t>(),
+      out_context_positions.data_ptr<int64_t>(),
+      out_context_slot_mapping.data_ptr<int64_t>(),
+      out_sample_indices.data_ptr<int64_t>(),
+      out_sample_pos.data_ptr<int64_t>(),
+      out_sample_idx_mapping.data_ptr<int32_t>(),
+      out_temperature.data_ptr<float>(),
+      out_seeds.data_ptr<int64_t>(),
+      otk, otp,
+      target_positions.data_ptr<int64_t>(),
+      target_query_start_loc.data_ptr<int32_t>(),
+      idx_mapping.data_ptr<int32_t>(),
+      last_sampled.data_ptr<int64_t>(),
+      next_prefill_tokens.data_ptr<int32_t>(),
+      num_sampled.data_ptr<int32_t>(),
+      num_rejected.data_ptr<int32_t>(),
+      in_temperature.data_ptr<float>(),
+      in_seeds.data_ptr<int64_t>(),
+      itk, itp,
+      block_table.data_ptr<int32_t>(),
+      (int)block_table.stride(0),
+      (int)parallel_drafting_token_id,
+      (int)block_size, bs_shift,
+      (int)num_query_per_req,
+      (int)num_speculative_steps,
+      (int)max_num_reqs,
+      (int)max_num_tokens,
+      (int)max_model_len,
+      (int)num_reqs,
+      sample_from_anchor ? 1 : 0,
+      pad_slot_id,
+      cap);
+}
+
+
+
+
+// ============================================================================
+// v0.3.1: MALL-Resident (29.0 MB < 32 MiB MALL) Per-32 Sym INT4 DSpark Markov!
+// ============================================================================
+__global__ __launch_bounds__(256) void k_dspark_markov_q4_pack(
+    const uint16_t* __restrict__ w2,    // [V, 256] bf16 contiguous
+    uint32_t* __restrict__ qw,          // [V, 32]  uint32 (interleaved nibbles +8)
+    __half* __restrict__ qsc,           // [V, 8]   fp16 scales (g=32)
+    int V) {
+  // 1 wave (32 lanes) packs 1 row; 8 waves/WG -> 8 rows/WG
+  const int tid = threadIdx.x;
+  const int wave = tid >> 5;
+  const int lane = tid & 31;
+  const int v = blockIdx.x * 8 + wave;
+  if (v >= V) return;
+
+  const uint16_t* row = w2 + (int64_t)v * 256 + lane * 8;
+  const u4v raw = *reinterpret_cast<const u4va*>(row);
+  float w[8];
+  w[0] = __uint_as_float((raw.x & 0xFFFFu) << 16);
+  w[1] = __uint_as_float(raw.x & 0xFFFF0000u);
+  w[2] = __uint_as_float((raw.y & 0xFFFFu) << 16);
+  w[3] = __uint_as_float(raw.y & 0xFFFF0000u);
+  w[4] = __uint_as_float((raw.z & 0xFFFFu) << 16);
+  w[5] = __uint_as_float(raw.z & 0xFFFF0000u);
+  w[6] = __uint_as_float((raw.w & 0xFFFFu) << 16);
+  w[7] = __uint_as_float(raw.w & 0xFFFF0000u);
+
+  float am = 0.0f;
+#pragma unroll
+  for (int i = 0; i < 8; ++i) am = fmaxf(am, fabsf(w[i]));
+  // Reduce max across 4 lanes (g=32 weights)
+  am = fmaxf(am, shx_f<2>(am));
+  am = fmaxf(am, shx_f<1>(am));
+  const float sc = fmaxf(am * (1.0f / 7.0f), 1e-7f);
+  const __half sc_h = (__half)sc;
+  const float sc_exact = (float)sc_h;
+  float inv_sc = 0.0f;
+  if (sc_exact > 0.0f) {
+    float r = __builtin_amdgcn_rcpf(sc_exact);
+    inv_sc = r * __builtin_fmaf(-sc_exact, r, 2.0f);
+  }
+
+  if ((lane & 3) == 0) {
+    qsc[(int64_t)v * 8 + (lane >> 2)] = sc_h;
+  }
+
+  uint32_t qn[8];
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    int qi = (int)nearbyintf(w[i] * inv_sc);
+    if (qi < -7) qi = -7;
+    if (qi > 7)  qi = 7;
+    qn[i] = (uint32_t)(qi + 8);
+  }
+  // Interleaved nibble layout for 1-instruction v_and_or_b32 half2 unpack:
+  //   (n0,n1) at bits (0,16), (n2,n3) at (4,20), (n4,n5) at (8,24), (n6,n7) at (12,28)
+  const uint32_t packed =
+      (qn[0]      ) | (qn[1] << 16) |
+      (qn[2] <<  4) | (qn[3] << 20) |
+      (qn[4] <<  8) | (qn[5] << 24) |
+      (qn[6] << 12) | (qn[7] << 28);
+  qw[(int64_t)v * 32 + lane] = packed;
+}
+
+using q4_h2v = _Float16 __attribute__((ext_vector_type(2)));
+__device__ __forceinline__ q4_h2v q4_as_h2(uint32_t u) {
+  return __builtin_bit_cast(q4_h2v, u);
+}
+__device__ __forceinline__ q4_h2v q4_mk_h2(float a, float b) {
+  q4_h2v v = {(_Float16)a, (_Float16)b};
+  return v;
+}
+
+template <int R, int BASE_BF16, int OUT_BF16, int USE_NT>
+__global__ __launch_bounds__(128) void k_dspark_markov_q4_bias_multimax(
+    const uint32_t* __restrict__ qw,        // [V, 32] uint32 (25.76 MB)
+    const uint16_t* __restrict__ qsc,       // [V, 8]  fp16 raw bits ( 3.22 MB)
+    const uint16_t* __restrict__ emb,       // [B, 256] bf16
+    const void* __restrict__ base_logits,   // [B, V] bf16 or fp32
+    const float* __restrict__ ranges,       // [4] or nullptr
+    const float* __restrict__ ts,           // [4] or nullptr
+    void* __restrict__ out_logits,          // [B, V] bf16 or fp32
+    int64_t emb_s0, int64_t base_s0, int64_t out_s0, int B, int V) {
+  __shared__ __attribute__((aligned(16))) uint32_t s_emb[R][128];  // R * 512 B
+  __shared__ float s_emb_sc[R];
+  const int b0 = blockIdx.y * R;
+  const int tid = threadIdx.x;
+  const int wave = tid >> 5;
+  const int lane = tid & 31;
+
+  // Load emb into LDS (128 threads * 2 BF16s = 256 BF16s per row!)
+#pragma unroll
+  for (int r = 0; r < R; ++r) {
+    const int br = (b0 + r < B) ? (b0 + r) : (B - 1);
+    const uint32_t* eb32 = reinterpret_cast<const uint32_t*>(emb + (int64_t)br * emb_s0);
+    s_emb[r][tid] = eb32[tid];
+  }
+  __syncthreads();
+
+  // Compute safe per-req emb scale so max(|e_scaled|) <= 16.0 -> zero FP16 overflow in 1039 * e!
+  if (wave == 0) {
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+      const u4v ev = *reinterpret_cast<const u4v*>(&s_emb[r][lane * 4]);
+      float am = 0.0f;
+      am = fmaxf(am, fabsf(__uint_as_float((ev.x & 0xFFFFu) << 16)));
+      am = fmaxf(am, fabsf(__uint_as_float(ev.x & 0xFFFF0000u)));
+      am = fmaxf(am, fabsf(__uint_as_float((ev.y & 0xFFFFu) << 16)));
+      am = fmaxf(am, fabsf(__uint_as_float(ev.y & 0xFFFF0000u)));
+      am = fmaxf(am, fabsf(__uint_as_float((ev.z & 0xFFFFu) << 16)));
+      am = fmaxf(am, fabsf(__uint_as_float(ev.z & 0xFFFF0000u)));
+      am = fmaxf(am, fabsf(__uint_as_float((ev.w & 0xFFFFu) << 16)));
+      am = fmaxf(am, fabsf(__uint_as_float(ev.w & 0xFFFF0000u)));
+      am = fmaxf(am, shx_f<16>(am)); am = fmaxf(am, shx_f<8>(am));
+      am = fmaxf(am, shx_f<4>(am));  am = fmaxf(am, shx_f<2>(am)); am = fmaxf(am, shx_f<1>(am));
+      if (lane == 0) s_emb_sc[r] = (am > 16.0f) ? (am * (1.0f / 16.0f)) : 1.0f;
+    }
+  }
+  __syncthreads();
+
+  // Preload normalized FP16x2 emb + 1032*sum_e offset into registers ONCE for all V rows!
+  q4_h2v e0[R], e1[R], e2[R], e3[R];
+  float emb_sc[R], bias_c[R];
+#pragma unroll
+  for (int r = 0; r < R; ++r) {
+    emb_sc[r] = s_emb_sc[r];
+    const float inv_es = __builtin_amdgcn_rcpf(emb_sc[r]);
+    const u4v ev = *reinterpret_cast<const u4v*>(&s_emb[r][lane * 4]);
+    const float f0 = __uint_as_float((ev.x & 0xFFFFu) << 16) * inv_es;
+    const float f1 = __uint_as_float(ev.x & 0xFFFF0000u)      * inv_es;
+    const float f2 = __uint_as_float((ev.y & 0xFFFFu) << 16) * inv_es;
+    const float f3 = __uint_as_float(ev.y & 0xFFFF0000u)      * inv_es;
+    const float f4 = __uint_as_float((ev.z & 0xFFFFu) << 16) * inv_es;
+    const float f5 = __uint_as_float(ev.z & 0xFFFF0000u)      * inv_es;
+    const float f6 = __uint_as_float((ev.w & 0xFFFFu) << 16) * inv_es;
+    const float f7 = __uint_as_float(ev.w & 0xFFFF0000u)      * inv_es;
+    e0[r] = q4_mk_h2(f0, f1);
+    e1[r] = q4_mk_h2(f2, f3);
+    e2[r] = q4_mk_h2(f4, f5);
+    e3[r] = q4_mk_h2(f6, f7);
+    // Exact FP16 rounded sum so 1032.0f * sum cancels (1024 + 8) * e with 0 systematic bias!
+    const float s_e = (float)e0[r][0] + (float)e0[r][1] + (float)e1[r][0] + (float)e1[r][1]
+                    + (float)e2[r][0] + (float)e2[r][1] + (float)e3[r][0] + (float)e3[r][1];
+    bias_c[r] = -1032.0f * s_e;
+  }
+
+  const bool has_mm = (ranges != nullptr && ts != nullptr);
+  float r0 = 0.f, r1 = 0.f, r2 = 0.f, r3 = 0.f, t0 = 0.f, t1 = 0.f, t2 = 0.f, t3 = 0.f;
+  if (has_mm) {
+    r0 = ranges[0]; r1 = ranges[1]; r2 = ranges[2]; r3 = ranges[3];
+    t0 = ts[0]; t1 = ts[1]; t2 = ts[2]; t3 = ts[3];
+  }
+
+  constexpr int U_ROWS = (R <= 4) ? 4 : 1;
+  const int grp = lane >> 2;  // 0..7
+  const int stride_v = gridDim.x * (4 * U_ROWS);
+  int v0 = (blockIdx.x * 4 + wave) * U_ROWS;
+
+  for (; v0 + (U_ROWS - 1) < V; v0 += stride_v) {
+    uint32_t qp[U_ROWS];
+    float scg[U_ROWS];
+#pragma unroll
+    for (int u = 0; u < U_ROWS; ++u) {
+      const int vi = v0 + u;
+      if constexpr (USE_NT) {
+        qp[u] = __builtin_nontemporal_load(qw + (int64_t)vi * 32 + lane);
+        scg[u] = (float)__builtin_bit_cast(_Float16, __builtin_nontemporal_load(qsc + (int64_t)vi * 8 + grp));
+      } else {
+        qp[u] = qw[(int64_t)vi * 32 + lane];
+        scg[u] = (float)__builtin_bit_cast(_Float16, qsc[(int64_t)vi * 8 + grp]);
+      }
+    }
+
+    float dots[R][U_ROWS];
+#pragma unroll
+    for (int u = 0; u < U_ROWS; ++u) {
+      const uint32_t q = qp[u];
+      const q4_h2v h0 = q4_as_h2(( q        & 0x000F000Fu) | 0x64006400u);
+      const q4_h2v h1 = q4_as_h2(((q >>  4) & 0x000F000Fu) | 0x64006400u);
+      const q4_h2v h2 = q4_as_h2(((q >>  8) & 0x000F000Fu) | 0x64006400u);
+      const q4_h2v h3 = q4_as_h2(((q >> 12) & 0x000F000Fu) | 0x64006400u);
+      const float sc = scg[u];
+#pragma unroll
+      for (int r = 0; r < R; ++r) {
+        float acc = bias_c[r];
+        acc = __builtin_amdgcn_fdot2(h0, e0[r], acc, false);
+        acc = __builtin_amdgcn_fdot2(h1, e1[r], acc, false);
+        acc = __builtin_amdgcn_fdot2(h2, e2[r], acc, false);
+        acc = __builtin_amdgcn_fdot2(h3, e3[r], acc, false);
+        acc *= sc;
+        acc += shx_f<16>(acc); acc += shx_f<8>(acc);
+        acc += shx_f<4>(acc);  acc += shx_f<2>(acc); acc += shx_f<1>(acc);
+        dots[r][u] = acc * emb_sc[r];
+      }
+    }
+
+    if (lane == 0) {
+#pragma unroll
+      for (int r = 0; r < R; ++r) {
+        if ((b0 + r) < B) {
+          const int br = b0 + r;
+          if constexpr (U_ROWS == 4) {
+            float bv[4], og[4];
+            if constexpr (BASE_BF16) {
+              const u2va bp2 = *reinterpret_cast<const u2va*>(
+                  static_cast<const uint16_t*>(base_logits) + (int64_t)br * base_s0 + v0);
+              bv[0] = __uint_as_float((bp2.x & 0xFFFFu) << 16);
+              bv[1] = __uint_as_float(bp2.x & 0xFFFF0000u);
+              bv[2] = __uint_as_float((bp2.y & 0xFFFFu) << 16);
+              bv[3] = __uint_as_float(bp2.y & 0xFFFF0000u);
+            } else {
+              const f4v brw = *reinterpret_cast<const f4va*>(
+                  static_cast<const float*>(base_logits) + (int64_t)br * base_s0 + v0);
+              bv[0] = brw.x; bv[1] = brw.y; bv[2] = brw.z; bv[3] = brw.w;
+            }
+#pragma unroll
+            for (int u = 0; u < 4; ++u) {
+              float lg = bv[u] + dots[r][u];
+              if (has_mm) lg = apply_multimax_scalar(lg, r0, r1, r2, r3, t0, t1, t2, t3);
+              og[u] = lg;
+            }
+            if constexpr (OUT_BF16) {
+              const uint32_t ox = (uint32_t)f32_to_bf16_rne(og[0]) | ((uint32_t)f32_to_bf16_rne(og[1]) << 16);
+              const uint32_t oy = (uint32_t)f32_to_bf16_rne(og[2]) | ((uint32_t)f32_to_bf16_rne(og[3]) << 16);
+              *reinterpret_cast<u2va*>(static_cast<uint16_t*>(out_logits) + (int64_t)br * out_s0 + v0) = (u2va){ox, oy};
+            } else {
+              *reinterpret_cast<f4va*>(static_cast<float*>(out_logits) + (int64_t)br * out_s0 + v0) = (f4v){og[0], og[1], og[2], og[3]};
+            }
+          } else {
+            const float bv0 = BASE_BF16
+                ? __uint_as_float(((uint32_t)static_cast<const uint16_t*>(base_logits)[(int64_t)br * base_s0 + v0]) << 16)
+                : static_cast<const float*>(base_logits)[(int64_t)br * base_s0 + v0];
+            float lg = bv0 + dots[r][0];
+            if (has_mm) lg = apply_multimax_scalar(lg, r0, r1, r2, r3, t0, t1, t2, t3);
+            if constexpr (OUT_BF16) {
+              static_cast<uint16_t*>(out_logits)[(int64_t)br * out_s0 + v0] = f32_to_bf16_rne(lg);
+            } else {
+              static_cast<float*>(out_logits)[(int64_t)br * out_s0 + v0] = lg;
+            }
+          }
+        }
+      }
+    }
+  }
+  // Tail for V not divisible by 4*U_ROWS (ERNIE V=201216 IS divisible by 16, safe guard anyway!)
+  for (int vi = v0; vi < V; ++vi) {
+    const uint32_t q = USE_NT ? __builtin_nontemporal_load(qw + (int64_t)vi * 32 + lane) : qw[(int64_t)vi * 32 + lane];
+    const uint16_t sc_raw = USE_NT ? __builtin_nontemporal_load(qsc + (int64_t)vi * 8 + grp) : qsc[(int64_t)vi * 8 + grp];
+    const float sc = (float)__builtin_bit_cast(_Float16, sc_raw);
+    const q4_h2v h0 = q4_as_h2(( q        & 0x000F000Fu) | 0x64006400u);
+    const q4_h2v h1 = q4_as_h2(((q >>  4) & 0x000F000Fu) | 0x64006400u);
+    const q4_h2v h2 = q4_as_h2(((q >>  8) & 0x000F000Fu) | 0x64006400u);
+    const q4_h2v h3 = q4_as_h2(((q >> 12) & 0x000F000Fu) | 0x64006400u);
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+      float acc = bias_c[r];
+      acc = __builtin_amdgcn_fdot2(h0, e0[r], acc, false);
+      acc = __builtin_amdgcn_fdot2(h1, e1[r], acc, false);
+      acc = __builtin_amdgcn_fdot2(h2, e2[r], acc, false);
+      acc = __builtin_amdgcn_fdot2(h3, e3[r], acc, false);
+      acc *= sc;
+      acc += shx_f<16>(acc); acc += shx_f<8>(acc);
+      acc += shx_f<4>(acc);  acc += shx_f<2>(acc); acc += shx_f<1>(acc);
+      if (lane == 0 && (b0 + r) < B) {
+        const int br = b0 + r;
+        const float bv0 = BASE_BF16
+            ? __uint_as_float(((uint32_t)static_cast<const uint16_t*>(base_logits)[(int64_t)br * base_s0 + vi]) << 16)
+            : static_cast<const float*>(base_logits)[(int64_t)br * base_s0 + vi];
+        float lg = bv0 + acc * emb_sc[r];
+        if (has_mm) lg = apply_multimax_scalar(lg, r0, r1, r2, r3, t0, t1, t2, t3);
+        if constexpr (OUT_BF16) static_cast<uint16_t*>(out_logits)[(int64_t)br * out_s0 + vi] = f32_to_bf16_rne(lg);
+        else                    static_cast<float*>(out_logits)[(int64_t)br * out_s0 + vi] = lg;
+      }
+    }
+  }
+}
+
+std::tuple<torch::Tensor, torch::Tensor> ernie_dspark_markov_q4_pack(torch::Tensor w2) {
+  TORCH_CHECK(w2.is_cuda() && w2.is_contiguous() && w2.dim() == 2 && w2.size(1) == 256 && w2.scalar_type() == torch::kBFloat16);
+  const int V = (int)w2.size(0);
+  auto qw  = torch::empty({V, 32}, w2.options().dtype(torch::kInt32));
+  auto qsc = torch::empty({V, 8},  w2.options().dtype(torch::kFloat16));
+  auto st = c10::hip::getCurrentHIPStream().stream();
+  hipLaunchKernelGGL(k_dspark_markov_q4_pack, dim3((V + 7) / 8), dim3(256), 0, st,
+                     reinterpret_cast<const uint16_t*>(w2.data_ptr()),
+                     reinterpret_cast<uint32_t*>(qw.data_ptr<int32_t>()),
+                     reinterpret_cast<__half*>(qsc.data_ptr<at::Half>()), V);
+  return {qw, qsc};
+}
+
+void ernie_dspark_markov_q4_bias_multimax(
+    torch::Tensor qw, torch::Tensor qsc, torch::Tensor markov_embed,
+    torch::Tensor base_logits,
+    c10::optional<torch::Tensor> ranges_opt, c10::optional<torch::Tensor> ts_opt,
+    torch::Tensor out_logits, bool use_nt) {
+  TORCH_CHECK(qw.is_cuda() && qw.is_contiguous() && qw.dim() == 2 && qw.size(1) == 32);
+  TORCH_CHECK(qsc.is_cuda() && qsc.is_contiguous() && qsc.dim() == 2 && qsc.size(1) == 8 && qsc.scalar_type() == torch::kFloat16);
+  TORCH_CHECK(markov_embed.is_cuda() && markov_embed.dim() == 2 && markov_embed.size(1) == 256 && markov_embed.scalar_type() == torch::kBFloat16);
+  TORCH_CHECK(base_logits.is_cuda() && base_logits.dim() == 2 && out_logits.is_cuda() && out_logits.dim() == 2);
+  const int B = (int)markov_embed.size(0);
+  const int V = (int)qw.size(0);
+  if (B == 0 || V == 0) return;
+  auto st = c10::hip::getCurrentHIPStream().stream();
+
+  const uint32_t* qwp = reinterpret_cast<const uint32_t*>(qw.data_ptr<int32_t>());
+  const uint16_t* qscp = reinterpret_cast<const uint16_t*>(qsc.data_ptr<at::Half>());
+  const uint16_t* ep  = reinterpret_cast<const uint16_t*>(markov_embed.data_ptr());
+  const void* blp     = base_logits.data_ptr();
+  void* op            = out_logits.data_ptr();
+  const float* rp     = ranges_opt.has_value() ? ranges_opt->data_ptr<float>() : nullptr;
+  const float* tp     = ts_opt.has_value() ? ts_opt->data_ptr<float>() : nullptr;
+  const bool base_bf16 = (base_logits.scalar_type() == torch::kBFloat16);
+  const bool out_bf16  = (out_logits.scalar_type() == torch::kBFloat16);
+  const int64_t es = markov_embed.stride(0), bs = base_logits.stride(0), os = out_logits.stride(0);
+
+  auto launch = [&](auto bbf_t, auto obf_t, auto nt_t) {
+    constexpr int BBF = decltype(bbf_t)::value;
+    constexpr int OBF = decltype(obf_t)::value;
+    constexpr int NT = decltype(nt_t)::value;
+    if (B == 1) {
+      hipLaunchKernelGGL((k_dspark_markov_q4_bias_multimax<1, BBF, OBF, NT>), dim3(256, 1), dim3(128), 0, st, qwp, qscp, ep, blp, rp, tp, op, es, bs, os, B, V);
+    } else if (B == 2) {
+      hipLaunchKernelGGL((k_dspark_markov_q4_bias_multimax<2, BBF, OBF, NT>), dim3(256, 1), dim3(128), 0, st, qwp, qscp, ep, blp, rp, tp, op, es, bs, os, B, V);
+    } else {
+      hipLaunchKernelGGL((k_dspark_markov_q4_bias_multimax<4, BBF, OBF, NT>), dim3(256, (B + 3) / 4), dim3(128), 0, st, qwp, qscp, ep, blp, rp, tp, op, es, bs, os, B, V);
+    }
+  };
+  auto d_nt = [&](auto bbf_t, auto obf_t) {
+    if (use_nt) launch(bbf_t, obf_t, std::integral_constant<int, 1>{});
+    else        launch(bbf_t, obf_t, std::integral_constant<int, 0>{});
+  };
+  auto d_obf = [&](auto bbf_t) {
+    if (out_bf16) d_nt(bbf_t, std::integral_constant<int, 1>{});
+    else          d_nt(bbf_t, std::integral_constant<int, 0>{});
+  };
+  if (base_bf16) d_obf(std::integral_constant<int, 1>{});
+  else           d_obf(std::integral_constant<int, 0>{});
+}
+
 PYBIND11_MODULE(ernie_fast_ops, m) {
   m.def("fused_route", &ernie_fused_route);
   m.def("fwht128", &ernie_fwht128);
@@ -4880,6 +5612,8 @@ PYBIND11_MODULE(ernie_fast_ops, m) {
         py::arg("norm_w") = c10::nullopt, py::arg("norm_eps") = 1e-6);
   m.def("dspark_markov_greedy", &ernie_dspark_markov_greedy);
   m.def("dspark_markov_bias_multimax", &ernie_dspark_markov_bias_multimax);
+  m.def("dspark_markov_q4_pack", &ernie_dspark_markov_q4_pack);
+  m.def("dspark_markov_q4_bias_multimax", &ernie_dspark_markov_q4_bias_multimax);
   m.def("fused_q_kv_rmsnorm", &ernie_fused_q_kv_rmsnorm);
   m.def("compress_norm_rope_store_c128", &ernie_compress_norm_rope_store_c128);
   m.def("fwht128_ue8m0_quant_weights", &ernie_fwht128_ue8m0_quant_weights);
@@ -4905,6 +5639,7 @@ PYBIND11_MODULE(ernie_fast_ops, m) {
         py::arg("position_ids"), py::arg("inv_freq_turns"), py::arg("q_head_padded"),
         py::arg("eps"), py::arg("cache_block_size"),
         py::arg("apply_q_norm") = true, py::arg("apply_q_rope") = true);
+  m.def("prepare_dflash_inputs_hip", &ernie_prepare_dflash_inputs_hip);
   m.def("rope_qk64_tf", &ernie_rope_qk64_tf,
         py::arg("positions"), py::arg("q_pe"), py::arg("k_pe"),
         py::arg("inv_freq_turns"), py::arg("is_neox") = false);

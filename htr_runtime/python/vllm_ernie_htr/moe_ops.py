@@ -26,7 +26,7 @@ TOPK = 10
 MAX_M = int(os.environ.get("ERNIE_HTR_MOE_MAX_M", "8"))
 if MAX_M not in (1, 2, 4, 8):
     MAX_M = 8
-MAXT = 16
+MAXT = 25
 SC_STRIDE = 6144   # w1 2048 | w3 2048 | w2 2048
 SV_STRIDE = 768    # w1 256  | w3 256  | w2 256
 SU_STRIDE = 512    # w1/w3 256 | w2 256
@@ -149,15 +149,20 @@ def _decode_scratch(dev: torch.device, req_T: int = 0) -> dict[str, torch.Tensor
         ns_dn = (MOE_I // 128 + BPS_DN - 1) // BPS_DN
         ns_gu_k2 = (MOE_H // 128 + BPS_GU_K2 - 1) // BPS_GU_K2
         ns_dn_k2 = (MOE_I // 128 + BPS_DN_K2 - 1) // BPS_DN_K2
-        # K=2 draft uses bps=4 up to T <= 16 (ns_k2 = 4) for B=2 DSpark-5!
-        ns_gu = max(ns_gu, ns_gu_k2)
-        ns_dn = max(ns_dn, ns_dn_k2)
+        # K=2 draft uses bps=4 only for T <= 16 (a_k2 <= 160); avoids oversizing part at MAXT=25!
+        a_k2 = min(a, 16 * TOPK)
+        part_elems = max(
+            a * ns_gu * m * 2 * MOE_I,
+            a * ns_dn * m * MOE_H,
+            a_k2 * ns_gu_k2 * m * 2 * MOE_I,
+            a_k2 * ns_dn_k2 * m * MOE_H,
+        )
         f = dict(dtype=torch.float32, device=dev)
         i32 = dict(dtype=torch.int32, device=dev)
         s = _SCRATCH[key] = dict(
             gu=torch.empty(a * m * 2 * MOE_I, **f),
             dn=torch.empty(a * m * MOE_H, **f),
-            part=torch.empty(max(a * ns_gu * m * 2 * MOE_I, a * ns_dn * m * MOE_H), **f),
+            part=torch.empty(part_elems, **f),
             cnt_gu=torch.zeros(a * (2 * MOE_I // 128), **i32),
             cnt_dn=torch.zeros(a * (MOE_H // 128), **i32),
             cnt_c2=torch.zeros(MOE_H // 128, **i32),
@@ -364,7 +369,7 @@ class Ernie5_5HTRRoutedExperts(nn.Module):
         if _HPF5_BMW_ENV is not None:
             bmw = 32 if T <= 128 else HPF5_BMW
         else:
-            bmw = 32 if T <= 1152 else (64 if T <= 2560 else 128)
+            bmw = 32 if T <= 128 else 128
         nt_use = HPF5_NT
         return _hpf5().hpf5_ernie_forward(
             x, ids32, w32,

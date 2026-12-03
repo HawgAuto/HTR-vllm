@@ -2232,7 +2232,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             # not have a speculator (i.e. self.speculator is None)
             _dth_drafts = self.req_states.draft_tokens[input_batch.idx_mapping]
             if (
-                isinstance(self.speculator, AutoRegressiveSpeculator)
+                self.speculator is not None
                 and 0 <= next_draft_depth < _dth_drafts.shape[1]
             ):
                 _dth_drafts = _dth_drafts[:, :next_draft_depth]

@@ -2197,8 +2197,8 @@ __global__ __launch_bounds__(128) void k_ernie_dsa_sparse_mla_quant(
     // 1. Cooperatively dequant 16 quantized KV rows -> BF16 KV_lds[16][584]
     const int32_t sl = s_slots[kr];
     if (sl >= 0) {
-      const int phys_blk = (block_size == 64) ? (sl >> 6) : (sl / block_size);
-      const int in_blk   = (block_size == 64) ? (sl & 63) : (sl % block_size);
+      const int phys_blk = (block_size == 256) ? (sl >> 8) : ((block_size == 64) ? (sl >> 6) : (sl / block_size));
+      const int in_blk   = (block_size == 256) ? (sl & 255) : ((block_size == 64) ? (sl & 63) : (sl % block_size));
       const uint8_t* row_p = kv_ptr + (int64_t)phys_blk * kv_blk_stride + (int64_t)in_blk * kv_row_stride;
 
       if constexpr (KV_FMT == 1) {
@@ -2453,8 +2453,8 @@ __global__ __launch_bounds__(256) void k_ernie_dsa_sparse_mla_quant_prefill_v28(
     // 1. Dequant 16 quantized KV rows -> BOTH KV_lds & VT_lds (4x fewer dequants vs 4-WG!)
     const int32_t sl = s_slots[kr_ld];
     if (sl >= 0) {
-      const int phys_blk = (block_size == 64) ? (sl >> 6) : (sl / block_size);
-      const int in_blk   = (block_size == 64) ? (sl & 63) : (sl % block_size);
+      const int phys_blk = (block_size == 256) ? (sl >> 8) : ((block_size == 64) ? (sl >> 6) : (sl / block_size));
+      const int in_blk   = (block_size == 256) ? (sl & 255) : ((block_size == 64) ? (sl & 63) : (sl % block_size));
       const uint8_t* row_p = kv_ptr + (int64_t)phys_blk * kv_blk_stride + (int64_t)in_blk * kv_row_stride;
 
       if constexpr (KV_FMT == 1) {
@@ -2731,8 +2731,8 @@ __global__ __launch_bounds__(256) void k_ernie_dsa_sparse_mla_quant_qreg_v28(
     if (sl < 0 || sl >= total_slots) sl = -1;
     dst.sl = sl;
     if (sl >= 0) {
-      const int phys_blk = (block_size == 64) ? (sl >> 6) : (sl / block_size);
-      const int in_blk   = (block_size == 64) ? (sl & 63) : (sl % block_size);
+      const int phys_blk = (block_size == 256) ? (sl >> 8) : ((block_size == 64) ? (sl >> 6) : (sl / block_size));
+      const int in_blk   = (block_size == 256) ? (sl & 255) : ((block_size == 64) ? (sl & 63) : (sl % block_size));
       const uint8_t* row_p = kv_ptr + (int64_t)phys_blk * kv_blk_stride + (int64_t)in_blk * kv_row_stride;
       if constexpr (KV_FMT == 1) {
         dst.sc_fp8 = *reinterpret_cast<const float*>(row_p + 512 + (sub16 >> 2) * 4);
@@ -2937,7 +2937,7 @@ __global__ __launch_bounds__(256) void k_ernie_dsa_sparse_mla_quant_qreg_v28(
 //   -> V=186 (NVFP4) / V=188 (FP8), vSp=0, sSp=0, scr=0, LDS<=63.0 KiB -> 2 WGs/WGP = 32 waves/WGP (+33% occ!)
 //   -> 1.206x (-90 ms) NVFP4, 1.240x (-107 ms) FP8 at T=4096 W=2048 (6L), 0.000000e+00 bit-exact!
 // ============================================================================
-template <int KV_FMT, int NUM_SPLITS = 1>
+template <int KV_FMT, int NUM_SPLITS = 1, int BLK_SHIFT = 6>
 __global__ __launch_bounds__(512) __attribute__((amdgpu_waves_per_eu(8, 8)))
 void k_ernie_dsa_sparse_mla_quant_512_v28(
     const uint16_t* __restrict__ q_ptr,
@@ -3066,8 +3066,8 @@ void k_ernie_dsa_sparse_mla_quant_512_v28(
 
   auto prefetch_from_sl = [&](int32_t sl, RawKV16& dst) {
     if (sl >= 0) {
-      const int phys_blk = sl >> 6;
-      const int in_blk   = sl & 63;
+      const int phys_blk = sl >> BLK_SHIFT;
+      const int in_blk   = sl & ((1 << BLK_SHIFT) - 1);
       const uint8_t* row_p = kv_ptr + (int64_t)phys_blk * kv_blk_stride + (int64_t)in_blk * kv_row_stride;
       dst.is_vld = 1u;
       if constexpr (KV_FMT == 1) {
@@ -3342,12 +3342,26 @@ torch::Tensor ernie_dsa_sparse_mla_quant(
     if (T >= 32) {
       if (block_size == 64) {
         if (kv_fmt == 1) {
-          hipLaunchKernelGGL((k_ernie_dsa_sparse_mla_quant_512_v28<1, 1>), dim3(T, 1, 1), dim3(512), 0, st,
+          hipLaunchKernelGGL((k_ernie_dsa_sparse_mla_quant_512_v28<1, 1, 6>), dim3(T, 1, 1), dim3(512), 0, st,
               qp, kvp, ip, sp, op, nullptr, nullptr, nullptr,
               q.stride(0), q.stride(1), kv_cache.stride(0), kv_cache.stride(1),
               indices.stride(0), out.stride(0), out.stride(1), num_blocks, block_size, W, (float)scale);
         } else {
-          hipLaunchKernelGGL((k_ernie_dsa_sparse_mla_quant_512_v28<2, 1>), dim3(T, 1, 1), dim3(512), 0, st,
+          hipLaunchKernelGGL((k_ernie_dsa_sparse_mla_quant_512_v28<2, 1, 6>), dim3(T, 1, 1), dim3(512), 0, st,
+              qp, kvp, ip, sp, op, nullptr, nullptr, nullptr,
+              q.stride(0), q.stride(1), kv_cache.stride(0), kv_cache.stride(1),
+              indices.stride(0), out.stride(0), out.stride(1), num_blocks, block_size, W, (float)scale);
+        }
+        return out;
+      }
+      if (block_size == 256) {
+        if (kv_fmt == 1) {
+          hipLaunchKernelGGL((k_ernie_dsa_sparse_mla_quant_512_v28<1, 1, 8>), dim3(T, 1, 1), dim3(512), 0, st,
+              qp, kvp, ip, sp, op, nullptr, nullptr, nullptr,
+              q.stride(0), q.stride(1), kv_cache.stride(0), kv_cache.stride(1),
+              indices.stride(0), out.stride(0), out.stride(1), num_blocks, block_size, W, (float)scale);
+        } else {
+          hipLaunchKernelGGL((k_ernie_dsa_sparse_mla_quant_512_v28<2, 1, 8>), dim3(T, 1, 1), dim3(512), 0, st,
               qp, kvp, ip, sp, op, nullptr, nullptr, nullptr,
               q.stride(0), q.stride(1), kv_cache.stride(0), kv_cache.stride(1),
               indices.stride(0), out.stride(0), out.stride(1), num_blocks, block_size, W, (float)scale);

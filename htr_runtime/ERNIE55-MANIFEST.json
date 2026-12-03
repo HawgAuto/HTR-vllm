@@ -1,16 +1,16 @@
 {
   "package": "vllm-ernie-htr",
-  "version": "0.2.8",
-  "target_image": "ghcr.io/hawgauto/vllm-htr:v0.2.8",
-  "base_image": "ghcr.io/hawgauto/vllm-htr:v0.2.7",
+  "version": "0.3.1",
+  "target_image": "ghcr.io/hawgauto/vllm-htr:v0.3.1",
+  "base_image": "ghcr.io/hawgauto/vllm-htr:v0.3.0",
   "arch": "gfx1151",
-  "wave": "v0.2.8-ernie55-roofline-prefill-decode-parsers",
-  "total_kernels": 686,
+  "wave": "v0.3.1-ernie55-decode-prefill-multireq-speed",
+  "total_kernels": 756,
   "native_bins": {
     "ernie_dsa_attn.so": {
-      "sha256": "f5a5c645ef96ca78879cfc148c2046d4ab553b5f2b0f8ab06e161150283f528c",
-      "bytes": 837640,
-      "kernels": 33,
+      "sha256": "7332543167a2b90ef05b4c7a49c0140918261761b72c7002a8ec865042c34e50",
+      "bytes": 877608,
+      "kernels": 35,
       "max_vgpr": 247,
       "vgpr_spills": 0,
       "sgpr_spills": 0,
@@ -18,9 +18,9 @@
       "scratch_ops": 0
     },
     "ernie_fast_ops.so": {
-      "sha256": "7c5b1bce4100a62fe259dfd5211655d21d03f520569a321e40cb4232dfe9b11d",
-      "bytes": 1771192,
-      "kernels": 198,
+      "sha256": "9419564183f1d082515327bc6f4aa046dcf50b091978bbadabcdb968e104dd01",
+      "bytes": 2348192,
+      "kernels": 246,
       "max_vgpr": 254,
       "vgpr_spills": 0,
       "sgpr_spills": 0,
@@ -28,9 +28,9 @@
       "scratch_ops": 0
     },
     "ernie_hca_attn.so": {
-      "sha256": "f0588ed0f87f1c817a858815e6a36fffb84549bb9329802576dc57a438cb2b02",
-      "bytes": 871392,
-      "kernels": 44,
+      "sha256": "2d080c90e67a295aefed4f2f61e3c3a312625970417d556bedaa5e8cf23d6839",
+      "bytes": 943816,
+      "kernels": 51,
       "max_vgpr": 237,
       "vgpr_spills": 0,
       "sgpr_spills": 0,
@@ -38,28 +38,28 @@
       "scratch_ops": 0
     },
     "ernie_k5_sp_prefill.so": {
-      "sha256": "663dfabfed82ba490087bc40eb0971e1e557a29d9c3ed0911af40ab2111f2a00",
-      "bytes": 1393408,
-      "kernels": 86,
-      "max_vgpr": 193,
+      "sha256": "6c42e490de87a2049ee89a6f8354dc9665faede6f83329aa7a12afdce64ccb1a",
+      "bytes": 1498064,
+      "kernels": 94,
+      "max_vgpr": 255,
       "vgpr_spills": 0,
       "sgpr_spills": 0,
       "div_ops": 0,
       "scratch_ops": 0
     },
     "hpf5_ernie.so": {
-      "sha256": "71062bd12d83b55fd607eb9ade6a254c8ca45436889cead19150dc2627377c1f",
-      "bytes": 939648,
-      "kernels": 35,
-      "max_vgpr": 118,
+      "sha256": "21638ae295045a44e4b5523dc9946213b472f7df1efb755d112057aa42ffafc1",
+      "bytes": 1054264,
+      "kernels": 40,
+      "max_vgpr": 124,
       "vgpr_spills": 0,
       "sgpr_spills": 0,
       "div_ops": 0,
       "scratch_ops": 0
     },
     "htr_moe_ernie.so": {
-      "sha256": "2787b275e75659759e8d646c716b90cbec7538526b7c74ed1c6168bf690d2caa",
-      "bytes": 2832952,
+      "sha256": "0257194a723338cb8b3f21b7d5b043a3ba0a46ad6e76ce2b007e782e9fef4ef8",
+      "bytes": 2832640,
       "kernels": 151,
       "max_vgpr": 93,
       "vgpr_spills": 0,
@@ -68,8 +68,8 @@
       "scratch_ops": 0
     },
     "htr_wo_a_ernie.so": {
-      "sha256": "f133d86067b76efa53903bd1334c142e06be184b6bc1aad13b11fba3c2e810a2",
-      "bytes": 1715056,
+      "sha256": "ffcbb6a8e3eebe1390a5df4f369ddc05a8a962e8db430de06e108b31b432277d",
+      "bytes": 1714912,
       "kernels": 120,
       "max_vgpr": 232,
       "vgpr_spills": 0,
@@ -78,8 +78,8 @@
       "scratch_ops": 0
     },
     "mhc_ernie.so": {
-      "sha256": "fe5b0f415774fe3a72292018bdba9f7718deee29a382425df75cb2fc70e019e1",
-      "bytes": 442248,
+      "sha256": "cf3700360afd56337be9093de719966b5da822326301944caab0d029f394cc1b",
+      "bytes": 442184,
       "kernels": 19,
       "max_vgpr": 108,
       "vgpr_spills": 0,
@@ -90,11 +90,13 @@
   },
   "shared_spec_bin": {
     "htr_spec_sample.so": {
-      "sha256": "2737362b8f0052a65238251c0c68d6870d4d963ad1ba9f8ea57331c15d850c3e",
-      "bytes": 1060936,
-      "kernels": 18,
-      "max_vgpr": 66,
+      "sha256": "7022d66e484a6f9d9cdf048e0af29d2b5687864fe7f346b37f13b72481013a17",
+      "bytes": 1849152,
+      "kernels": 58,
+      "max_vgpr": 118,
       "vgpr_spills": 0,
+      "sgpr_spills": 0,
+      "div_ops": 240,
       "scratch_ops": 0
     }
   },
@@ -104,20 +106,20 @@
       "bytes": 1022
     },
     "vllm_ernie_htr/attention.py": {
-      "sha256": "ebfde4717e2c4502bf3e0f1237afdbdfc739e8aef39c581cc5c98062e7a7b89d",
-      "bytes": 71196
+      "sha256": "c51722b88e7ef56ee5d61828b1c754a6f6c5111f1c9883d3e8e360fdec27a825",
+      "bytes": 82307
     },
     "vllm_ernie_htr/config.py": {
       "sha256": "f16d057b11bd8b8e920259657b41651d003908f99ff8aff4a94118a4912c343d",
       "bytes": 7887
     },
     "vllm_ernie_htr/dspark.py": {
-      "sha256": "b9674f46a0e5ccc5bbc7eafc1f290326ec714c1a0190dcc374a52b68fba60ddf",
-      "bytes": 23118
+      "sha256": "e5c00c7ef5a48e3ea4095eab54780202c9476ba598c7d1abf90aa049ce09267e",
+      "bytes": 24466
     },
     "vllm_ernie_htr/fast_ops.py": {
-      "sha256": "16f8123c0c864f4d7fd3f2c455e32e141a6f66f2651b11031be22c8669c28c38",
-      "bytes": 4254
+      "sha256": "9a08fd5edde2513cd697a78eb2e19d5393fbb1442f2875015369295a969a9be9",
+      "bytes": 4253
     },
     "vllm_ernie_htr/flashindexer.py": {
       "sha256": "4bdcb4f90d290e7198ab13651e54b4cca6531341a2bdc7d776460a455ed012e4",
@@ -128,20 +130,20 @@
       "bytes": 14057
     },
     "vllm_ernie_htr/model.py": {
-      "sha256": "f1375f14ed6cdd7a0134e4f25120e29392fcbff4b16d493a359bd01f055ed4db",
-      "bytes": 38224
+      "sha256": "24b686cf674413ca23f02b2d77b6c6edb2eabd248bc8126b6cac0e01ffebe040",
+      "bytes": 44028
     },
     "vllm_ernie_htr/moe_ops.py": {
-      "sha256": "0fe082c08396d023f6fdc7c53a3d26674d34e33498bc4f05ca1982247be5edfe",
-      "bytes": 16147
+      "sha256": "faec15e390fdbc64a149ca6886160c1b72e0fc54ad4f268b7c887cc27262955f",
+      "bytes": 18993
     },
     "vllm_ernie_htr/parser.py": {
       "sha256": "7b10a59d750d1f7108adad6b8a1ce6717b30ba3bdc6ddadf85df6e7587f5000b",
       "bytes": 9970
     },
     "vllm_ernie_htr/patches.py": {
-      "sha256": "a756be1b58e175e56dd0d318d4cb02926383de671d0a3f1f5a637d8580260be2",
-      "bytes": 89609
+      "sha256": "4b7d634ea074283c28c42452d200f97fed32778236578c38084934e3f06a04fc",
+      "bytes": 111094
     },
     "vllm_ernie_htr/reasoning_parser.py": {
       "sha256": "617d4ec8cbebffa0f6b228d80b4020a749c09be11cdc7fe3a760761b7268d4f7",

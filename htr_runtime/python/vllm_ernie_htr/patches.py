@@ -987,6 +987,9 @@ def _patch_htr_native_policy_for_dspark() -> None:
             ("ERNIE_DSPARK_DRAFT_FILTER", "1"),
             ("VLLM_SPARSE_INDEXER_MAX_LOGITS_MB", "128"),
             ("PYTORCH_HIP_ALLOC_CONF", "garbage_collection_threshold:0.6"),
+            ("OMP_NUM_THREADS", "1"),
+            ("ERNIE_DSPARK_MARKOV_Q4", "1"),
+            ("HTR_IDLE_TRIM_DELAY_S", "5.0"),
         ):
             if _ek not in _os.environ:
                 _os.environ[_ek] = _ev
@@ -1011,6 +1014,32 @@ def _patch_htr_native_policy_for_dspark() -> None:
                 args.hf_overrides = hfo
                 applied["enable_flashindexer"] = True
 
+        # 2b. Auto concurrency-aware Dynamic SD for multi-request DSpark (mns >= 2 only;
+        # leaves mns=1 1M NVFP4 production untouched; opt-out via ERNIE_DYNAMIC_DSPARK=0).
+        mns = int(getattr(args, "max_num_seqs", None) or 1)
+        spec = getattr(args, "speculative_config", None)
+        if (
+            mns >= 2
+            and isinstance(spec, dict)
+            and spec.get("method") == "dspark"
+            and _os.environ.get("ERNIE_DYNAMIC_DSPARK", "1") != "0"
+            and "num_speculative_tokens_per_batch_size" not in spec
+            and not spec.get("enable_adaptive_verification")
+        ):
+            k = int(spec.get("num_speculative_tokens") or 5)
+            tiers = None
+            if k >= 4:
+                tiers = [[1, 1, k], [2, 2, min(3, k)]]
+                if mns >= 3:
+                    tiers.append([3, mns, min(2, k)])
+            elif k >= 3 and mns >= 3:
+                tiers = [[1, 2, k], [3, mns, min(2, k)]]
+            if tiers:
+                spec = dict(spec)
+                spec["num_speculative_tokens_per_batch_size"] = tiers
+                args.speculative_config = spec
+                applied["num_speculative_tokens_per_batch_size"] = tiers
+
         # 3. Default compilation_config.mode = 0 (NONE) & right-sized cudagraph_capture_sizes
         cc = getattr(args, "compilation_config", None)
         if cc is not None:
@@ -1021,14 +1050,25 @@ def _patch_htr_native_policy_for_dspark() -> None:
                 getattr(cc, "cudagraph_capture_sizes", None) is None
                 and not getattr(args, "enforce_eager", False)
             ):
-                mns = int(getattr(args, "max_num_seqs", None) or 1)
                 spec = getattr(args, "speculative_config", None)
                 if isinstance(spec, dict) and spec.get("method") == "dspark":
                     k = int(spec.get("num_speculative_tokens") or 5)
+                    dyn_tiers = spec.get("num_speculative_tokens_per_batch_size")
                     if spec.get("enable_adaptive_verification"):
                         base = set(range(1, k + 2))
                         if mns > 1:
                             base |= {mns, mns * (k + 1)}
+                        sizes = sorted(base)
+                    elif isinstance(dyn_tiers, list) and dyn_tiers:
+                        base = {1, k, k + 1}
+                        for row in dyn_tiers:
+                            if isinstance(row, (list, tuple)) and len(row) == 3:
+                                lo, hi, tk = int(row[0]), int(row[1]), int(row[2])
+                                for b in range(max(1, lo), min(mns, hi) + 1):
+                                    if b * (tk + 1) <= 24:
+                                        base.add(b * (tk + 1))
+                                    if b * k <= 24:
+                                        base.add(b * k)
                         sizes = sorted(base)
                     elif mns <= 1:
                         sizes = sorted({1, k, k + 1})
@@ -1062,12 +1102,30 @@ def _patch_htr_native_policy_for_dspark() -> None:
     hnp.prepare_engine = prepare_engine_wrapped
 
 
+_TEMP_PTR_TO_TOPKP: dict[int, tuple] = {}
+_DSPARK_DUMMY_DEPTH = 0
+
+
 def _dspark_draft_filter_enabled() -> bool:
     import os
     env = os.environ.get("ERNIE_DSPARK_DRAFT_FILTER")
     if env is not None:
         return env == "1"
     return os.environ.get("Q38SPEC_DRAFT_FILTER") == "1"
+
+
+def _ensure_dspark_q38_bufs(spec_obj):
+    import torch
+    tk = getattr(spec_obj, "_q38_topk", None)
+    tp = getattr(spec_obj, "_q38_topp", None)
+    n = spec_obj.temperature.shape[0]
+    if tk is None or tp is None or tk.shape[0] != n:
+        tk = torch.full((n,), 1 << 30, dtype=torch.int32, device=spec_obj.temperature.device)
+        tp = torch.ones((n,), dtype=torch.float32, device=spec_obj.temperature.device)
+        spec_obj._q38_topk = tk
+        spec_obj._q38_topp = tp
+    _TEMP_PTR_TO_TOPKP[spec_obj.temperature.data_ptr()] = (tk, tp)
+    return tk, tp
 
 
 def _dspark_sample_filtered_or_orig(self, logits, idx_map, sample_pos, step, orig_fn):
@@ -1089,14 +1147,7 @@ def _dspark_sample_filtered_or_orig(self, logits, idx_map, sample_pos, step, ori
 
     import q38spec
 
-    tk = getattr(self, "_q38_topk", None)
-    tp = getattr(self, "_q38_topp", None)
-    if tk is None or tp is None:
-        n = self.temperature.shape[0]
-        tk = torch.full((n,), 1 << 30, dtype=torch.int32, device=self.temperature.device)
-        tp = torch.ones((n,), dtype=torch.float32, device=self.temperature.device)
-        self._q38_topk = tk
-        self._q38_topp = tp
+    tk, tp = _ensure_dspark_q38_bufs(self)
 
     if logits.is_cuda and os.environ.get("HTR_Q38_FILTER_GUMBEL_FUSED", "1") == "1":
         max_reqs, num_steps = self.draft_logits.shape[0], self.draft_logits.shape[1]
@@ -1242,6 +1293,114 @@ def patch_dspark_sample_logits() -> None:
                             self.draft_tokens[:num_reqs, i] = draft_sampled_i
                             prev = draft_sampled_i
                     else:
+                        # v0.3.1: Single-launch fused Top-K Markov + MultiMax + Filter + Gumbel (10-16x faster!)
+                        _mk_topk = int(os.environ.get("ERNIE_DSPARK_MARKOV_TOPK", "0"))
+                        _w1 = getattr(getattr(mhead, "markov_w1", None), "weight", None)
+                        _use_mk_v31 = (
+                            _mk_topk in (256, 512)
+                            and _dspark_draft_filter_enabled()
+                            and self._d2t_scatter_index is None
+                            and self.draft_watermarker is None
+                            and _w1 is not None
+                            and _w1.is_cuda
+                            and _w1.is_contiguous()
+                            and _w1.dtype == torch.bfloat16
+                            and _w1.shape == (self.vocab_size, 256)
+                        )
+                        if _use_mk_v31:
+                            try:
+                                import q38spec
+                                _sext = q38spec._spec_sample_ext()
+                                if hasattr(_sext, "dspark_markov_topk_sample_v31_native"):
+                                    tk, tp = _ensure_dspark_q38_bufs(self)
+                                    max_reqs_d, num_steps_d = self.draft_logits.shape[0], self.draft_logits.shape[1]
+                                    sp = getattr(self, "_q38_sparse_bufs", None)
+                                    if sp is None or sp[0].shape[0] != max_reqs_d or sp[0].shape[1] != num_steps_d:
+                                        dev = self.draft_logits.device
+                                        sp = (
+                                            torch.full((max_reqs_d, num_steps_d, q38spec.KC), -1, dtype=torch.int32, device=dev),
+                                            torch.full((max_reqs_d, num_steps_d, q38spec.KC), float("-inf"), dtype=torch.float32, device=dev),
+                                            torch.zeros((max_reqs_d, num_steps_d), dtype=torch.int32, device=dev),
+                                        )
+                                        self._q38_sparse_bufs = sp
+                                    q38spec._STATE["draft_sparse"][self.draft_logits.data_ptr()] = sp
+                                    write_dense = os.environ.get("HTR_SPARSE_REJECTION_ZERO_DENSE") != "1"
+                                    out_emb = None
+                                    if self.use_confidence_head:
+                                        _ebuf = getattr(self, "_ernie_mk_emb_buf", None)
+                                        if _ebuf is None or _ebuf.shape[0] < self.max_num_reqs or _ebuf.shape[1] != n_spec:
+                                            _ebuf = torch.empty((self.max_num_reqs, n_spec, 256), dtype=torch.bfloat16, device=w2.device)
+                                            self._ernie_mk_emb_buf = _ebuf
+                                        out_emb = _ebuf[:num_reqs]
+                                    _sext.dspark_markov_topk_sample_v31_native(
+                                        _w1, w2, base_logits.contiguous(), prev,
+                                        ranges, ts, idx_map.contiguous(),
+                                        self.temperature, tk, tp, self.seeds,
+                                        sample_pos.contiguous(),
+                                        self.draft_tokens[:num_reqs],
+                                        self.draft_logits if write_dense else None,
+                                        sp[0], sp[1], sp[2],
+                                        out_emb,
+                                        int(num_steps_d), int(_mk_topk),
+                                        bool(write_dense), bool(self.use_fp64_gumbel),
+                                    )
+                                    if not getattr(self, "_ernie_mk_v31_logged", False):
+                                        self._ernie_mk_v31_logged = True
+                                        logger.info(
+                                            "ERNIE_DSPARK_MARKOV_TOPK_V31 active cand_k=%d rows=%d n_spec=%d write_dense=%s",
+                                            _mk_topk, num_reqs, n_spec, write_dense,
+                                        )
+                                    if self.use_confidence_head:
+                                        confidence = self.model.compute_confidence(
+                                            sample_hidden, out_emb.flatten(0, 1)
+                                        )
+                                        self.draft_token_confidence_probs[:num_reqs] = confidence.view(num_reqs, n_spec)
+                                    return
+                            except Exception as _exc:
+                                logger.warning("ERNIE_DSPARK_MARKOV_TOPK_V31 fallback: %r", _exc)
+                        # v0.3.1: Full-vocab 29.0 MB MALL-resident per-32 INT4 Markov (cos=0.9987, 0 vocab truncation, 3.0-3.4x faster!)
+                        if (
+                            os.environ.get("ERNIE_DSPARK_MARKOV_Q4", "1") == "1"
+                            and hasattr(fops, "dspark_markov_q4_pack")
+                            and hasattr(fops, "dspark_markov_q4_bias_multimax")
+                        ):
+                            q4p = getattr(mhead, "_ernie_markov_q4", None)
+                            if q4p is None:
+                                q4p = fops.dspark_markov_q4_pack(w2)
+                                mhead._ernie_markov_q4 = q4p
+                            qw_q4, qsc_q4 = q4p
+                            lbuf_bf = getattr(self, "_ernie_markov_logits_bf16_buf", None)
+                            if lbuf_bf is None or lbuf_bf.shape[0] < self.max_num_reqs or lbuf_bf.shape[1] != vocab_size:
+                                lbuf_bf = torch.empty((self.max_num_reqs, vocab_size), dtype=torch.bfloat16, device=w2.device)
+                                self._ernie_markov_logits_bf16_buf = lbuf_bf
+                            out_lg_bf = lbuf_bf[:num_reqs]
+                            use_nt_q4 = (num_reqs >= 4)
+                            if not getattr(self, "_ernie_mk_q4_logged", False):
+                                self._ernie_mk_q4_logged = True
+                                logger.info(
+                                    "ERNIE_DSPARK_MARKOV_Q4_V31 active (29.0MB MALL-resident g=32 INT4, full-vocab=%d, out=bf16)",
+                                    vocab_size,
+                                )
+                            for i in range(n_spec):
+                                markov_embed = self.model.markov_embed(prev)
+                                if self.use_confidence_head:
+                                    confidence_markov_embeds.append(markov_embed)
+                                fops.dspark_markov_q4_bias_multimax(
+                                    qw_q4, qsc_q4, markov_embed.to(torch.bfloat16), base_logits[:, i],
+                                    ranges, ts, out_lg_bf, use_nt_q4,
+                                )
+                                draft_sampled_i = _dspark_sample_filtered_or_orig(
+                                    self, out_lg_bf, idx_map[:, i], sample_pos[:, i], i, orig
+                                )
+                                self.draft_tokens[:num_reqs, i] = draft_sampled_i
+                                prev = draft_sampled_i
+                            if self.use_confidence_head:
+                                confidence = self.model.compute_confidence(
+                                    sample_hidden,
+                                    torch.stack(confidence_markov_embeds, dim=1).flatten(0, 1),
+                                )
+                                self.draft_token_confidence_probs[:num_reqs] = confidence.view(num_reqs, n_spec)
+                            return
                         # Probabilistic fast path: fuse markov_w2 @ emb + base_logits + multimax into 1 NT kernel
                         lbuf = getattr(self, "_ernie_markov_logits_buf", None)
                         if lbuf is None or lbuf.shape[0] < self.max_num_reqs or lbuf.shape[1] != vocab_size:
@@ -1286,13 +1445,145 @@ def patch_dspark_sample_logits() -> None:
     #    (-9.36ms per intermediate 4K chunk, ~-65.5ms on 32K prefill!).
     # Strictly scoped to Ernie5_5DSparkForCausalLM (has combine_hidden_states_list) & T > 16
     # (eager prefill only — decode & HIP graphs untouched). Opt-out: ERNIE_DSPARK_PREFILL_FAST=0.
+    # v0.3.1: Zero-JIT HIP prepare_dflash_inputs + fused per-request top_k/top_p copy for DSpark!
+    from vllm.v1.worker.gpu.spec_decode.dflash import speculator as _dflash_mod
+    _orig_prep = getattr(_dflash_mod, "prepare_dflash_inputs", None)
+    if (
+        _orig_prep is not None
+        and not getattr(_orig_prep, "_ernie5_hip_v31", False)
+        and os.environ.get("ERNIE_PREPARE_DFLASH_HIP", "1") == "1"
+    ):
+        _PAD_SLOT_ID = int(getattr(_dflash_mod, "PAD_SLOT_ID", -1))
+
+        @functools.wraps(_orig_prep)
+        def _prepare_dflash_inputs_v31(
+            input_buffers,
+            query_slot_mapping,
+            context_positions,
+            context_slot_mapping,
+            sample_indices,
+            sample_pos,
+            sample_idx_mapping,
+            temperature,
+            seeds,
+            input_batch,
+            num_sampled,
+            num_rejected,
+            last_sampled,
+            next_prefill_tokens,
+            input_temperature,
+            input_seeds,
+            block_table,
+            block_size,
+            cp_rank,
+            cp_size,
+            cp_interleave,
+            parallel_drafting_token_id,
+            num_query_per_req,
+            num_speculative_steps,
+            max_num_reqs,
+            max_num_tokens,
+            max_model_len,
+            sample_from_anchor=False,
+        ):
+            from .fast_ops import get_fast_ops
+            fops = get_fast_ops()
+            if cp_size == 1 and fops is not None and hasattr(fops, "prepare_dflash_inputs_hip"):
+                out_tk = out_tp = in_tk = in_tp = None
+                if _DSPARK_DUMMY_DEPTH == 0 and _dspark_draft_filter_enabled():
+                    dst_pair = _TEMP_PTR_TO_TOPKP.get(temperature.data_ptr())
+                    if dst_pair is not None:
+                        import q38spec
+                        ss = q38spec._STATE.get("sampling_states")
+                        if ss is not None:
+                            out_tk, out_tp = dst_pair
+                            in_tk, in_tp = ss.top_k.gpu, ss.top_p.gpu
+                num_reqs = input_batch.num_reqs
+                max_target_query_len = int(input_batch.num_scheduled_tokens.max())
+                max_tokens_per_req = max_target_query_len + int(num_query_per_req)
+                import torch as _torch
+                _tpos = input_batch.positions
+                if _tpos.dtype != _torch.int64:
+                    _tpos = _tpos.to(_torch.int64)
+                _tqsl = input_batch.query_start_loc
+                if _tqsl.dtype != _torch.int32:
+                    _tqsl = _tqsl.to(_torch.int32)
+                _idx_map = input_batch.idx_mapping
+                if _idx_map.dtype != _torch.int32:
+                    _idx_map = _idx_map.to(_torch.int32)
+                _ls = last_sampled if last_sampled.dtype == _torch.int64 else last_sampled.to(_torch.int64)
+                _npt = next_prefill_tokens if next_prefill_tokens.dtype == _torch.int32 else next_prefill_tokens.to(_torch.int32)
+                _ns = num_sampled if num_sampled.dtype == _torch.int32 else num_sampled.to(_torch.int32)
+                _nr = num_rejected if num_rejected.dtype == _torch.int32 else num_rejected.to(_torch.int32)
+                _bt = block_table if block_table.dtype == _torch.int32 else block_table.to(_torch.int32)
+                fops.prepare_dflash_inputs_hip(
+                    input_buffers.input_ids,
+                    input_buffers.positions,
+                    input_buffers.is_padding,
+                    input_buffers.query_start_loc,
+                    input_buffers.seq_lens,
+                    query_slot_mapping,
+                    context_positions,
+                    context_slot_mapping,
+                    sample_indices,
+                    sample_pos,
+                    sample_idx_mapping,
+                    temperature,
+                    seeds,
+                    out_tk,
+                    out_tp,
+                    _tpos,
+                    _tqsl,
+                    _idx_map,
+                    _ls,
+                    _npt,
+                    _ns,
+                    _nr,
+                    input_temperature,
+                    input_seeds,
+                    in_tk,
+                    in_tp,
+                    _bt,
+                    int(block_size),
+                    int(parallel_drafting_token_id),
+                    int(num_query_per_req),
+                    int(num_speculative_steps),
+                    int(max_num_reqs),
+                    int(max_num_tokens),
+                    int(max_model_len),
+                    int(num_reqs),
+                    int(max_tokens_per_req),
+                    bool(sample_from_anchor),
+                    _PAD_SLOT_ID,
+                )
+                return
+            _orig_prep(
+                input_buffers, query_slot_mapping, context_positions, context_slot_mapping,
+                sample_indices, sample_pos, sample_idx_mapping, temperature, seeds, input_batch,
+                num_sampled, num_rejected, last_sampled, next_prefill_tokens,
+                input_temperature, input_seeds, block_table, block_size,
+                cp_rank, cp_size, cp_interleave, parallel_drafting_token_id,
+                num_query_per_req, num_speculative_steps, max_num_reqs, max_num_tokens,
+                max_model_len, sample_from_anchor,
+            )
+            if _DSPARK_DUMMY_DEPTH == 0 and _dspark_draft_filter_enabled():
+                dst_pair = _TEMP_PTR_TO_TOPKP.get(temperature.data_ptr())
+                if dst_pair is not None:
+                    import q38spec
+                    ss = q38spec._STATE.get("sampling_states")
+                    if ss is not None:
+                        dst_pair[0].copy_(ss.top_k.gpu[: dst_pair[0].shape[0]], non_blocking=True)
+                        dst_pair[1].copy_(ss.top_p.gpu[: dst_pair[1].shape[0]], non_blocking=True)
+
+        _prepare_dflash_inputs_v31._ernie5_hip_v31 = True  # type: ignore[attr-defined]
+        _dflash_mod.prepare_dflash_inputs = _prepare_dflash_inputs_v31
+        logger.info("ERNIE_PREPARE_DFLASH_HIP v0.3.1 active (zero-JIT + fused top_k/top_p copy)")
+
     orig_propose = getattr(DSparkSpeculator, "propose", None)
     if (
         orig_propose is not None
         and not getattr(orig_propose, "_ernie5_prefill_fast", False)
-        and os.environ.get("ERNIE_DSPARK_PREFILL_FAST", "1") == "1"
     ):
-        from vllm.v1.worker.gpu.spec_decode.dflash.speculator import prepare_dflash_inputs
 
         @functools.wraps(orig_propose)
         def _propose_fast(
@@ -1314,16 +1605,44 @@ def patch_dspark_sample_logits() -> None:
             mm_inputs=None,
             is_profile=False,
         ):
+            global _DSPARK_DUMMY_DEPTH
+            if _dspark_draft_filter_enabled():
+                _ensure_dspark_q38_bufs(self)
             combine_list = getattr(self.model, "combine_hidden_states_list", None)
             num_target_tokens = input_batch.num_tokens
             if (
-                combine_list is None
+                os.environ.get("ERNIE_DSPARK_PREFILL_FAST", "1") != "1"
+                or combine_list is None
                 or dummy_run
                 or is_profile
                 or dp_sync is not None
                 or num_target_tokens <= 16
                 or getattr(self, "use_acceptance_estimator", False)
             ):
+                if dummy_run or is_profile:
+                    _DSPARK_DUMMY_DEPTH += 1
+                    try:
+                        return orig_propose(
+                            self,
+                            input_batch,
+                            attn_metadata,
+                            slot_mappings,
+                            last_hidden_states,
+                            aux_hidden_states,
+                            num_sampled,
+                            num_rejected,
+                            last_sampled,
+                            next_prefill_tokens,
+                            temperature,
+                            seeds,
+                            dp_sync=dp_sync,
+                            dummy_run=dummy_run,
+                            skip_attn_for_dummy_run=skip_attn_for_dummy_run,
+                            mm_inputs=mm_inputs,
+                            is_profile=is_profile,
+                        )
+                    finally:
+                        _DSPARK_DUMMY_DEPTH -= 1
                 return orig_propose(
                     self,
                     input_batch,
@@ -1417,7 +1736,7 @@ def patch_dspark_sample_logits() -> None:
                 )
             assert self.draft_kv_cache_group_id >= 0
             for i, gid in enumerate(self.draft_kv_cache_group_ids):
-                prepare_dflash_inputs(
+                _dflash_mod.prepare_dflash_inputs(
                     self.input_buffers,
                     self.block_tables.slot_mappings[gid],
                     self.context_positions,
@@ -1497,8 +1816,10 @@ def _use_k5_unsplit_gemv(M: int, mt: int) -> bool:
     """
     if M == 1:
         return mt <= 128 or mt >= 4096
-    if 2 <= M <= 16:
+    if 2 <= M <= 20:
         return True
+    if 21 <= M <= 24:
+        return mt <= 1024
     return False
 
 

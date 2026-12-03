@@ -669,27 +669,44 @@ class EngineCore:
             draft_token_ids = self.model_executor.take_draft_token_ids()
             if draft_token_ids is not None:
                 self.scheduler.update_draft_token_ids(draft_token_ids)
-        # Idle-only unified-memory trim: handles both sync step() and async step_with_batch_queue()
-        # where the final request drains on a follow-up step with model_executed=False.
+        # Idle-only unified-memory trim with v0.3.1 debounce (default 5.0s) so back-to-back
+        # sequential / multi-turn requests don't stall on empty_cache() + malloc_trim(0).
         if model_executed:
             self._htr_idle_trim_pending = True
+            self._htr_idle_since = None
         if getattr(self, "_htr_idle_trim_pending", False) and not self.scheduler.has_requests():
-            self._htr_idle_trim_pending = False
-            try:
-                import ctypes as _ctypes
-                import os as _os
-                import torch as _torch
-                if _os.environ.get("HTR_IDLE_CACHE_TRIM", "1") == "1" and _torch.cuda.is_available():
-                    import sys as _sys
-                    _rm = _sys.modules.get("htr_moe_serve.routes")
-                    if _rm is not None and hasattr(_rm, "clear_prefill_scratch"):
-                        _rm.clear_prefill_scratch()
-                    _gap = _torch.cuda.memory_reserved() - _torch.cuda.memory_allocated()
-                    if _gap >= 128 * 1024 * 1024:
-                        _torch.cuda.empty_cache()
-                        _ctypes.CDLL("libc.so.6").malloc_trim(0)
-            except Exception:
-                pass
+            import os as _os
+            _delay = float(_os.environ.get("HTR_IDLE_TRIM_DELAY_S", "5.0"))
+            if _delay <= 0.0:
+                self._htr_run_idle_trim()
+            elif getattr(self, "_htr_idle_since", None) is None:
+                self._htr_idle_since = time.monotonic()
+
+    def _htr_maybe_run_idle_trim(self) -> None:
+        if getattr(self, "_htr_idle_trim_pending", False) and getattr(self, "_htr_idle_since", None) is not None:
+            import os as _os
+            _delay = float(_os.environ.get("HTR_IDLE_TRIM_DELAY_S", "5.0"))
+            if (time.monotonic() - self._htr_idle_since) >= _delay:
+                self._htr_run_idle_trim()
+
+    def _htr_run_idle_trim(self) -> None:
+        self._htr_idle_trim_pending = False
+        self._htr_idle_since = None
+        try:
+            import ctypes as _ctypes
+            import os as _os
+            import torch as _torch
+            if _os.environ.get("HTR_IDLE_CACHE_TRIM", "1") == "1" and _torch.cuda.is_available():
+                import sys as _sys
+                _rm = _sys.modules.get("htr_moe_serve.routes")
+                if _rm is not None and hasattr(_rm, "clear_prefill_scratch"):
+                    _rm.clear_prefill_scratch()
+                _gap = _torch.cuda.memory_reserved() - _torch.cuda.memory_allocated()
+                if _gap >= 128 * 1024 * 1024:
+                    _torch.cuda.empty_cache()
+                    _ctypes.CDLL("libc.so.6").malloc_trim(0)
+        except Exception:
+            pass
 
     def step_with_batch_queue(
         self,
@@ -1528,10 +1545,27 @@ class EngineCoreProc(EngineCore):
                     logger.debug("EngineCore waiting for work.")
                     waited = True
             block = self.process_input_queue_block
+            _trim_timeout = None
+            if (
+                block
+                and getattr(self, "_htr_idle_trim_pending", False)
+                and getattr(self, "_htr_idle_since", None) is not None
+            ):
+                import os as _os
+                _delay = float(_os.environ.get("HTR_IDLE_TRIM_DELAY_S", "5.0"))
+                _rem = _delay - (time.monotonic() - self._htr_idle_since)
+                if _rem <= 0.0:
+                    self._htr_run_idle_trim()
+                else:
+                    _trim_timeout = _rem
             try:
-                req = self.input_queue.get(block=block)
+                req = self.input_queue.get(block=block, timeout=_trim_timeout)
+                self._htr_idle_since = None
                 self._handle_client_request(*req)
             except queue.Empty:
+                if _trim_timeout is not None:
+                    self._htr_run_idle_trim()
+                    continue
                 break
             if not block:
                 break

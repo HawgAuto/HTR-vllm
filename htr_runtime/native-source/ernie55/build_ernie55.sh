@@ -18,7 +18,9 @@ hipcc $COMMON "$SRC_DIR/ernie_fast_ops.hip" -o "$OUT_DIR/ernie_fast_ops.so" &
 hipcc $COMMON "$SRC_DIR/ernie_hca_attn.hip" -o "$OUT_DIR/ernie_hca_attn.so" &
 hipcc $COMMON "$SRC_DIR/ernie_dsa_attn.hip" -o "$OUT_DIR/ernie_dsa_attn.so" &
 hipcc $COMMON "$SRC_DIR/ernie_k5_sp_prefill.hip" -o "$OUT_DIR/ernie_k5_sp_prefill.so" &
-if [ -f "$SRC_DIR/../spec_sample/htr_spec_sample_v28.hip" ]; then
+if [ -f "$SRC_DIR/../spec_sample/htr_spec_sample_v31.hip" ]; then
+  hipcc $COMMON "$SRC_DIR/../spec_sample/htr_spec_sample_v31.hip" -o "$OUT_DIR/htr_spec_sample.so" &
+elif [ -f "$SRC_DIR/../spec_sample/htr_spec_sample_v28.hip" ]; then
   hipcc $COMMON "$SRC_DIR/../spec_sample/htr_spec_sample_v28.hip" -o "$OUT_DIR/htr_spec_sample.so" &
 fi
 wait

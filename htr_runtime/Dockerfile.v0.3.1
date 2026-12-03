@@ -1,0 +1,40 @@
+FROM ghcr.io/hawgauto/vllm-htr:v0.3.0
+
+USER root
+
+LABEL org.opencontainers.image.version="0.3.1" \
+      org.opencontainers.image.description="vllm-htr v0.3.1 — ERNIE-5.5 Speed Optimization Release: Adaptive Dual-Bucket HPF5 MoE prefill (dual_k16), NVFP4 bs=256 DSA v28 WMMA, MALL-resident INT4 DSpark Markov, Exact top-p Sparse Rejection v31, Zero-JIT prepare_dflash_inputs, M=17..24 K5 GEMV + Absorb/UV, Debounced Idle Cache Trim & Auto Concurrency-Aware Dynamic SD"
+
+ENV OMP_NUM_THREADS=1 \
+    ERNIE_DSPARK_MARKOV_Q4=1 \
+    HTR_IDLE_TRIM_DELAY_S=5.0
+
+# 1. Native gfx1151 Wave32 binaries (5 updated; all other ERNIE & Qwen3.8 binaries preserved verbatim)
+COPY native-bin/hpf5_ernie.so           /opt/vllm-htr/native-bin/hpf5_ernie.so
+COPY native-bin/ernie_dsa_attn.so       /opt/vllm-htr/native-bin/ernie_dsa_attn.so
+COPY native-bin/ernie_fast_ops.so       /opt/vllm-htr/native-bin/ernie_fast_ops.so
+COPY native-bin/ernie_k5_sp_prefill.so  /opt/vllm-htr/native-bin/ernie_k5_sp_prefill.so
+COPY native-bin/htr_spec_sample.so      /opt/vllm-htr/native-bin/htr_spec_sample.so
+
+# 2. Matching native HIP sources
+COPY native-source/ernie55/hpf5_ernie.hip           /opt/vllm-htr/native-source/ernie55/hpf5_ernie.hip
+COPY native-source/ernie55/ernie_dsa_attn.hip       /opt/vllm-htr/native-source/ernie55/ernie_dsa_attn.hip
+COPY native-source/ernie55/ernie_fast_ops.hip       /opt/vllm-htr/native-source/ernie55/ernie_fast_ops.hip
+COPY native-source/ernie55/ernie_k5_sp_prefill.hip  /opt/vllm-htr/native-source/ernie55/ernie_k5_sp_prefill.hip
+COPY native-source/spec_sample/htr_spec_sample_v31.hip /opt/vllm-htr/native-source/spec_sample/htr_spec_sample_v31.hip
+
+# 3. Verified Python runtime updates
+COPY py/vllm_ernie_htr/moe_ops.py       /opt/vllm-htr/python/vllm_ernie_htr/moe_ops.py
+COPY py/vllm_ernie_htr/attention.py     /opt/vllm-htr/python/vllm_ernie_htr/attention.py
+COPY py/vllm_ernie_htr/patches.py       /opt/vllm-htr/python/vllm_ernie_htr/patches.py
+COPY py/vllm_spec/rejection_sampler.py  /opt/venv/lib/python3.14/site-packages/vllm/v1/worker/gpu/spec_decode/rejection_sampler.py
+COPY py/vllm_engine/core.py             /opt/venv/lib/python3.14/site-packages/vllm/v1/engine/core.py
+COPY py/vllm_engine/core_client.py      /opt/venv/lib/python3.14/site-packages/vllm/v1/engine/core_client.py
+COPY py/vllm_worker/model_runner.py     /opt/venv/lib/python3.14/site-packages/vllm/v1/worker/gpu/model_runner.py
+COPY py/vllm_worker/cudagraph_utils.py  /opt/venv/lib/python3.14/site-packages/vllm/v1/worker/gpu/cudagraph_utils.py
+
+# 4. Run in-image gfx1151 ISA audit, symbol check, and manifest refresh
+COPY finalize_v031.py /tmp/finalize_v031.py
+RUN /opt/venv/bin/python3 /tmp/finalize_v031.py && rm -f /tmp/finalize_v031.py
+
+USER 1000:1000

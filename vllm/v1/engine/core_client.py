@@ -2099,6 +2099,8 @@ class AsyncInprocClient(EngineCoreClient):
                     getattr(core, "batch_queue", None)
                 )
                 if not has_work:
+                    if hasattr(core, "_htr_maybe_run_idle_trim"):
+                        core._htr_maybe_run_idle_trim()
                     try:
                         cmd = self._cmd_q.get(timeout=0.5)
                     except queue.Empty:

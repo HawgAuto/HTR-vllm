@@ -2010,8 +2010,9 @@ __device__ __forceinline__ void k5_unsplit_tile_loop_big(
     const _Float16* __restrict__ xt,
     int j0, int j1, int n, int lane, int phase, int mr,
     float a0[M_CAP], float a1[M_CAP]) {
-  static_assert(M_CAP > 8 && M_CAP <= 16, "M_CAP must be in 9..16");
-  constexpr int R2 = M_CAP - 8;
+  static_assert(M_CAP > 8 && M_CAP <= 24, "M_CAP must be in 9..24");
+  constexpr int R2 = (M_CAP > 16) ? 8 : (M_CAP - 8);
+  constexpr int R3 = (M_CAP > 16) ? (M_CAP - 16) : 0;
   const int g = lane >> 3, q = lane & 7;
   const int nloc = j1 - j0;
   if (nloc <= 0) return;
@@ -2076,6 +2077,21 @@ __device__ __forceinline__ void k5_unsplit_tile_loop_big(
         a0[8+r] = __builtin_amdgcn_fdot2(w0[2], xv[r][2], a0[8+r], false); a1[8+r] = __builtin_amdgcn_fdot2(w1[2], xv[r][3], a1[8+r], false);
         a0[8+r] = __builtin_amdgcn_fdot2(w0[3], xv[r][3], a0[8+r], false); a1[8+r] = __builtin_amdgcn_fdot2(w1[3], xv[r][2], a1[8+r], false);
       }
+      if constexpr (R3 > 0) {
+#pragma unroll
+        for (int r = 0; r < R3; ++r) {
+          const int rr = min(16 + r, mr - 1);
+          const uint4 u0 = reinterpret_cast<const uint4*>(xt + (size_t)rr * n + j * 16)[0];
+          xv[r][0] = as_h2(u0.x); xv[r][1] = as_h2(u0.y); xv[r][2] = as_h2(u0.z); xv[r][3] = as_h2(u0.w);
+        }
+#pragma unroll
+        for (int r = 0; r < R3; ++r) {
+          a0[16+r] = __builtin_amdgcn_fdot2(w0[0], xv[r][0], a0[16+r], false); a1[16+r] = __builtin_amdgcn_fdot2(w1[0], xv[r][1], a1[16+r], false);
+          a0[16+r] = __builtin_amdgcn_fdot2(w0[1], xv[r][1], a0[16+r], false); a1[16+r] = __builtin_amdgcn_fdot2(w1[1], xv[r][0], a1[16+r], false);
+          a0[16+r] = __builtin_amdgcn_fdot2(w0[2], xv[r][2], a0[16+r], false); a1[16+r] = __builtin_amdgcn_fdot2(w1[2], xv[r][3], a1[16+r], false);
+          a0[16+r] = __builtin_amdgcn_fdot2(w0[3], xv[r][3], a0[16+r], false); a1[16+r] = __builtin_amdgcn_fdot2(w1[3], xv[r][2], a1[16+r], false);
+        }
+      }
 
       w0[0] = as_h2(val_f16bits2(ext16<16 +  9*5>(V), ext16<16 + 10*5>(V)));
       w1[0] = as_h2(val_f16bits2(ext16<16 + 27*5>(V), ext16<16 + 28*5>(V)));
@@ -2121,6 +2137,21 @@ __device__ __forceinline__ void k5_unsplit_tile_loop_big(
         a0[8+r] = __builtin_amdgcn_fdot2(w0[1], xv[r][1], a0[8+r], false); a1[8+r] = __builtin_amdgcn_fdot2(w1[1], xv[r][0], a1[8+r], false);
         a0[8+r] = __builtin_amdgcn_fdot2(w0[2], xv[r][2], a0[8+r], false); a1[8+r] = __builtin_amdgcn_fdot2(w1[2], xv[r][3], a1[8+r], false);
         a0[8+r] = __builtin_amdgcn_fdot2(w0[3], xv[r][3], a0[8+r], false); a1[8+r] = __builtin_amdgcn_fdot2(w1[3], xv[r][2], a1[8+r], false);
+      }
+      if constexpr (R3 > 0) {
+#pragma unroll
+        for (int r = 0; r < R3; ++r) {
+          const int rr = min(16 + r, mr - 1);
+          const uint4 u1 = reinterpret_cast<const uint4*>(xt + (size_t)rr * n + j * 16)[1];
+          xv[r][0] = as_h2(u1.x); xv[r][1] = as_h2(u1.y); xv[r][2] = as_h2(u1.z); xv[r][3] = as_h2(u1.w);
+        }
+#pragma unroll
+        for (int r = 0; r < R3; ++r) {
+          a0[16+r] = __builtin_amdgcn_fdot2(w0[0], xv[r][0], a0[16+r], false); a1[16+r] = __builtin_amdgcn_fdot2(w1[0], xv[r][1], a1[16+r], false);
+          a0[16+r] = __builtin_amdgcn_fdot2(w0[1], xv[r][1], a0[16+r], false); a1[16+r] = __builtin_amdgcn_fdot2(w1[1], xv[r][0], a1[16+r], false);
+          a0[16+r] = __builtin_amdgcn_fdot2(w0[2], xv[r][2], a0[16+r], false); a1[16+r] = __builtin_amdgcn_fdot2(w1[2], xv[r][3], a1[16+r], false);
+          a0[16+r] = __builtin_amdgcn_fdot2(w0[3], xv[r][3], a0[16+r], false); a1[16+r] = __builtin_amdgcn_fdot2(w1[3], xv[r][2], a1[16+r], false);
+        }
       }
     } else if (step + 4 < nloc) {
       int jn_base = step + 4 + phase;
@@ -2230,7 +2261,7 @@ __global__ __launch_bounds__(256) void k_gemv_k5_unsplit_epi_big(
 }
 
 template <int M_CAP>
-__global__ __launch_bounds__(256) void k_gemv_k5_unsplit_epi8_big(
+__device__ __forceinline__ void k_gemv_k5_unsplit_epi8_big_body(
     const uint32_t* __restrict__ qw,
     const _Float16* __restrict__ xt,
     float* __restrict__ part,
@@ -2658,6 +2689,26 @@ __global__ __launch_bounds__(256) void k_gemv_k5_unsplit_ns1_128_w8(
 }
 
 template <int M_CAP>
+__global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(8))) void k_gemv_k5_unsplit_epi8_big_c8(
+    const uint32_t* __restrict__ qw, const _Float16* __restrict__ xt, float* __restrict__ part,
+    unsigned* __restrict__ counters, const float* __restrict__ xs, const float* __restrict__ tok,
+    const __half* __restrict__ scales, float cb, const uint8_t* __restrict__ sv,
+    const uint16_t* __restrict__ bias, uint16_t* __restrict__ y,
+    int mt, int nt, int nsplit, int tps, int mr) {
+  k_gemv_k5_unsplit_epi8_big_body<M_CAP>(qw, xt, part, counters, xs, tok, scales, cb, sv, bias, y, mt, nt, nsplit, tps, mr);
+}
+
+template <int M_CAP>
+__global__ __launch_bounds__(256) void k_gemv_k5_unsplit_epi8_big(
+    const uint32_t* __restrict__ qw, const _Float16* __restrict__ xt, float* __restrict__ part,
+    unsigned* __restrict__ counters, const float* __restrict__ xs, const float* __restrict__ tok,
+    const __half* __restrict__ scales, float cb, const uint8_t* __restrict__ sv,
+    const uint16_t* __restrict__ bias, uint16_t* __restrict__ y,
+    int mt, int nt, int nsplit, int tps, int mr) {
+  k_gemv_k5_unsplit_epi8_big_body<M_CAP>(qw, xt, part, counters, xs, tok, scales, cb, sv, bias, y, mt, nt, nsplit, tps, mr);
+}
+
+template <int M_CAP>
 __global__ __launch_bounds__(256) void k_gemv_k5_unsplit_ns1_128_w8_big(
     const uint32_t* __restrict__ qw, const _Float16* __restrict__ xt,
     const float* __restrict__ xs, const float* __restrict__ tok,
@@ -2769,19 +2820,21 @@ __global__ __launch_bounds__(512) void k_gemv_k5_unsplit_ns1_128_w16_big(
       bv[0] = __uint_as_float((br.x & 0xFFFFu) << 16); bv[1] = __uint_as_float(br.x & 0xFFFF0000u);
       bv[2] = __uint_as_float((br.y & 0xFFFFu) << 16); bv[3] = __uint_as_float(br.y & 0xFFFF0000u);
     }
-    const f4v s4 = *reinterpret_cast<const f4v*>(&blk_s[0][w][lane * 4])
-                 + *reinterpret_cast<const f4v*>(&blk_s[1][w][lane * 4]);
-    const float c = 1534.0f * xs[w], t = tok[w];
-    float v[4] = { (s4.x - c) * sc[0] * t, (s4.y - c) * sc[1] * t, (s4.z - c) * sc[2] * t, (s4.w - c) * sc[3] * t };
-    fwht128_wave(v, lane);
-    float o[4] = {
-      v[0] * (1.0f / 11.313708498984761f), v[1] * (1.0f / 11.313708498984761f),
-      v[2] * (1.0f / 11.313708498984761f), v[3] * (1.0f / 11.313708498984761f),
-    };
-    if (sg4 & 1u) o[0] = -o[0]; if (sg4 & 2u) o[1] = -o[1];
-    if (sg4 & 4u) o[2] = -o[2]; if (sg4 & 8u) o[3] = -o[3];
-    if (bias != nullptr) { o[0] += bv[0]; o[1] += bv[1]; o[2] += bv[2]; o[3] += bv[3]; }
-    *reinterpret_cast<uint2*>(y + (size_t)w * m + base) = {f32_to_bf16x2_rne(o[0], o[1]), f32_to_bf16x2_rne(o[2], o[3])};
+    for (int r = w; r < mr; r += 16) {
+      const f4v s4 = *reinterpret_cast<const f4v*>(&blk_s[0][r][lane * 4])
+                   + *reinterpret_cast<const f4v*>(&blk_s[1][r][lane * 4]);
+      const float c = 1534.0f * xs[r], t = tok[r];
+      float v[4] = { (s4.x - c) * sc[0] * t, (s4.y - c) * sc[1] * t, (s4.z - c) * sc[2] * t, (s4.w - c) * sc[3] * t };
+      fwht128_wave(v, lane);
+      float o[4] = {
+        v[0] * (1.0f / 11.313708498984761f), v[1] * (1.0f / 11.313708498984761f),
+        v[2] * (1.0f / 11.313708498984761f), v[3] * (1.0f / 11.313708498984761f),
+      };
+      if (sg4 & 1u) o[0] = -o[0]; if (sg4 & 2u) o[1] = -o[1];
+      if (sg4 & 4u) o[2] = -o[2]; if (sg4 & 8u) o[3] = -o[3];
+      if (bias != nullptr) { o[0] += bv[0]; o[1] += bv[1]; o[2] += bv[2]; o[3] += bv[3]; }
+      *reinterpret_cast<uint2*>(y + (size_t)r * m + base) = {f32_to_bf16x2_rne(o[0], o[1]), f32_to_bf16x2_rne(o[2], o[3])};
+    }
   }
 }
 
@@ -2789,7 +2842,7 @@ static torch::Tensor g_k5u_part_buf;
 static float* get_k5u_part_ptr(int64_t need, const torch::Tensor& ref) {
   if (!g_k5u_part_buf.defined() || g_k5u_part_buf.numel() < need || g_k5u_part_buf.device() != ref.device()) {
     // 4M floats = 16 MiB covers all ERNIE-5.5 shapes up to M=16 (including lm_head 201216) without HIP-graph realloc!
-    g_k5u_part_buf = torch::empty({std::max<int64_t>(need, 4 * 1024 * 1024)}, ref.options().dtype(torch::kFloat32));
+    g_k5u_part_buf = torch::empty({std::max<int64_t>(need, 6 * 1024 * 1024)}, ref.options().dtype(torch::kFloat32));
   }
   return g_k5u_part_buf.data_ptr<float>();
 }
@@ -2804,7 +2857,7 @@ torch::Tensor gemv_k5_unsplit_epi(
   const int mt = (int)qw.size(0), nt = (int)qw.size(1);
   const int M = (int)xt.size(0);
   const int m = mt * 16;
-  TORCH_CHECK(M >= 1 && M <= 16 && (mt % 8) == 0 && xt.size(1) == nt * 16);
+  TORCH_CHECK(M >= 1 && M <= 24 && (mt % 8) == 0 && xt.size(1) == nt * 16);
 
   auto y = torch::empty({M, m}, qw.options().dtype(torch::kBFloat16));
   auto st = c10::hip::getCurrentHIPStream().stream();
@@ -2858,7 +2911,7 @@ torch::Tensor gemv_k5_unsplit_epi(
   // Wave 21+29: Zero-partial, zero-fence, zero-atomic 128-row WG for concurrent B=2 decode (M=9..16):
   //   - w16_big: ALL mt in 128..256 (MoE_fc1_lat, HCA_kv_a, SH_gate_up, HCA_DSA_wo_b, HCA_o_gate, MoE_fc2, L0_down) + wq_b (2048x64)
   //   - w8_big : DSA o_gate (512x96), DSA q_b (1024x96), L0 gu (1792x256), lm_head (12576x256)
-  if (M >= 9 && M <= 16 && mt >= 128 && nt >= 32) {
+  if (M >= 9 && M <= 24 && mt >= 128 && nt >= 32) {
     const bool use_w16 = (mt <= 256) || (mt >= 2048 && nt == 64);
     const bool use_w8  = (!use_w16) && (mt >= 512 && nt >= 64);
     if (use_w16) {
@@ -2866,8 +2919,14 @@ torch::Tensor gemv_k5_unsplit_epi(
       if (M <= 12) {
         hipLaunchKernelGGL((k_gemv_k5_unsplit_ns1_128_w16_big<12>), g128, dim3(512), 0, st,
                            qwp, xtp, xsp, tokp, sclp, (float)cb, svp, bp, yp, mt, nt, M);
-      } else {
+      } else if (M <= 16) {
         hipLaunchKernelGGL((k_gemv_k5_unsplit_ns1_128_w16_big<16>), g128, dim3(512), 0, st,
+                           qwp, xtp, xsp, tokp, sclp, (float)cb, svp, bp, yp, mt, nt, M);
+      } else if (M <= 20) {
+        hipLaunchKernelGGL((k_gemv_k5_unsplit_ns1_128_w16_big<20>), g128, dim3(512), 0, st,
+                           qwp, xtp, xsp, tokp, sclp, (float)cb, svp, bp, yp, mt, nt, M);
+      } else {
+        hipLaunchKernelGGL((k_gemv_k5_unsplit_ns1_128_w16_big<24>), g128, dim3(512), 0, st,
                            qwp, xtp, xsp, tokp, sclp, (float)cb, svp, bp, yp, mt, nt, M);
       }
       return y;
@@ -2876,8 +2935,14 @@ torch::Tensor gemv_k5_unsplit_epi(
       if (M <= 12) {
         hipLaunchKernelGGL((k_gemv_k5_unsplit_ns1_128_w8_big<12>), g128, dim3(256), 0, st,
                            qwp, xtp, xsp, tokp, sclp, (float)cb, svp, bp, yp, mt, nt, M);
-      } else {
+      } else if (M <= 16) {
         hipLaunchKernelGGL((k_gemv_k5_unsplit_ns1_128_w8_big<16>), g128, dim3(256), 0, st,
+                           qwp, xtp, xsp, tokp, sclp, (float)cb, svp, bp, yp, mt, nt, M);
+      } else if (M <= 20) {
+        hipLaunchKernelGGL((k_gemv_k5_unsplit_ns1_128_w8_big<20>), g128, dim3(256), 0, st,
+                           qwp, xtp, xsp, tokp, sclp, (float)cb, svp, bp, yp, mt, nt, M);
+      } else {
+        hipLaunchKernelGGL((k_gemv_k5_unsplit_ns1_128_w8_big<24>), g128, dim3(256), 0, st,
                            qwp, xtp, xsp, tokp, sclp, (float)cb, svp, bp, yp, mt, nt, M);
       }
       return y;
@@ -2910,9 +2975,21 @@ torch::Tensor gemv_k5_unsplit_epi(
     case 8: LAUNCH_K5U(8); break;
     case 9: case 10: case 11: case 12:
       // Wave 20: VMEM-FIFO-fixed big<12> beats k_gemv_k5_wmma_dec_epi8 across ALL 11 ERNIE-5.5 shapes (-1.27 ms/step)!
-      if (e8) hipLaunchKernelGGL((k_gemv_k5_unsplit_epi8_big<12>), grid, dim3(256), 0, st,
+      if (e8) hipLaunchKernelGGL((k_gemv_k5_unsplit_epi8_big_c8<12>), grid, dim3(256), 0, st,
                                  qwp, xtp, pp, cntp, xsp, tokp, sclp, (float)cb, svp, bp, yp, mt, nt, ns_eff, tps, M);
       else    hipLaunchKernelGGL((k_gemv_k5_unsplit_epi_big<12>), grid, dim3(256), 0, st,
+                                 qwp, xtp, pp, cntp, xsp, tokp, sclp, (float)cb, svp, bp, yp, mt, nt, ns_eff, tps, M);
+      break;
+    case 17: case 18: case 19: case 20:
+      if (e8) hipLaunchKernelGGL((k_gemv_k5_unsplit_epi8_big<20>), grid, dim3(256), 0, st,
+                                 qwp, xtp, pp, cntp, xsp, tokp, sclp, (float)cb, svp, bp, yp, mt, nt, ns_eff, tps, M);
+      else    hipLaunchKernelGGL((k_gemv_k5_unsplit_epi_big<20>), grid, dim3(256), 0, st,
+                                 qwp, xtp, pp, cntp, xsp, tokp, sclp, (float)cb, svp, bp, yp, mt, nt, ns_eff, tps, M);
+      break;
+    case 21: case 22: case 23: case 24:
+      if (e8) hipLaunchKernelGGL((k_gemv_k5_unsplit_epi8_big<24>), grid, dim3(256), 0, st,
+                                 qwp, xtp, pp, cntp, xsp, tokp, sclp, (float)cb, svp, bp, yp, mt, nt, ns_eff, tps, M);
+      else    hipLaunchKernelGGL((k_gemv_k5_unsplit_epi_big<24>), grid, dim3(256), 0, st,
                                  qwp, xtp, pp, cntp, xsp, tokp, sclp, (float)cb, svp, bp, yp, mt, nt, ns_eff, tps, M);
       break;
     default:
@@ -2925,7 +3002,7 @@ torch::Tensor gemv_k5_unsplit_epi(
         hipLaunchKernelGGL(k_gemv_k5_wmma_dec_epi8, grid_w, dim3(256), 0, st,
                            qwp, xtp, pp, cntp, xsp, tokp, sclp, (float)cb, svp, bp, yp, mt, nt, ns_w, tps_w, M);
       } else {
-        if (e8) hipLaunchKernelGGL((k_gemv_k5_unsplit_epi8_big<16>), grid, dim3(256), 0, st,
+        if (e8) hipLaunchKernelGGL((k_gemv_k5_unsplit_epi8_big_c8<16>), grid, dim3(256), 0, st,
                                    qwp, xtp, pp, cntp, xsp, tokp, sclp, (float)cb, svp, bp, yp, mt, nt, ns_eff, tps, M);
         else    hipLaunchKernelGGL((k_gemv_k5_unsplit_epi_big<16>), grid, dim3(256), 0, st,
                                    qwp, xtp, pp, cntp, xsp, tokp, sclp, (float)cb, svp, bp, yp, mt, nt, ns_eff, tps, M);

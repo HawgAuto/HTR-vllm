@@ -1541,7 +1541,7 @@ class Ernie5_5ROCmSparseMLAImpl(MLAAttentionImpl[Ernie5_5ROCmSparseMLAMetadata])
         q_pe = q_act[..., self.qk_nope_head_dim :]
         fops = get_fast_ops()
         use_nt_absorb = (
-            1 <= num_actual <= 8
+            1 <= num_actual <= 24
             and _os.environ.get("ERNIE_BF16_GEMV_NT", "1") == "1"
             and fops is not None
             and hasattr(fops, "dsa_q_absorb_cat")

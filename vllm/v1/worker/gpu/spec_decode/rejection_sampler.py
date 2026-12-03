@@ -228,8 +228,21 @@ class RejectionSampler:
         ss = self.sampler.sampling_states
         tk = ss.top_k.np[idx_np]
         temp = ss.temperature.np[idx_np]
-        if not bool(np.all((temp == 0.0) | (tk <= 64))):
-            return False
+        ext = _spec_rej_ext()
+        has_v31 = hasattr(ext, "target_sample_sparse_v31_native") and hasattr(ext, "sparse_rejection_sample_v31_native")
+        if has_v31:
+            tp = ss.top_p.np[idx_np]
+            mp = ss.min_p.np[idx_np]
+            dense_ok = (
+                os.environ.get("HTR_SPARSE_REJECTION_ZERO_DENSE") != "1"
+                and (draft_logits is None or draft_logits.dtype == torch.float32)
+            )
+            topp_only_ok = ((tk >= logits.shape[1]) & (tp > 0.0) & (tp < 1.0) & (mp <= 0.0)) if dense_ok else False
+            if not bool(np.all((temp == 0.0) | (tk <= 64) | topp_only_ok)):
+                return False
+        else:
+            if not bool(np.all((temp == 0.0) | (tk <= 64))):
+                return False
         if draft_logits is not None and _lookup_draft_sparse(draft_logits) is None:
             return False
         return True
@@ -244,6 +257,28 @@ class RejectionSampler:
     ) -> tuple[torch.Tensor, torch.Tensor]:
         ext = _spec_rej_ext()
         ss = self.sampler.sampling_states
+        sp = _lookup_draft_sparse(draft_logits)
+        d_ids = sp[0] if sp is not None else None
+        d_vals = sp[1] if sp is not None else None
+        d_valid = sp[2] if (sp is not None and len(sp) > 2) else None
+        if hasattr(ext, "target_sample_sparse_v31_native") and hasattr(ext, "sparse_rejection_sample_v31_native"):
+            lg_c = logits.contiguous()
+            t_ids, t_vals, t_lse, t_valid = ext.target_sample_sparse_v31_native(
+                lg_c,
+                input_batch.expanded_idx_mapping,
+                ss.temperature.gpu,
+                ss.min_p.gpu,
+                ss.top_k.gpu,
+                ss.top_p.gpu,
+            )
+            return ext.sparse_rejection_sample_v31_native(
+                lg_c, draft_logits,
+                t_ids, t_vals, t_lse, t_valid,
+                d_ids, d_vals, d_valid,
+                draft_sampled, input_batch.cu_num_logits, pos,
+                input_batch.idx_mapping, ss.temperature.gpu, ss.top_p.gpu, ss.seeds.gpu,
+                int(self.num_speculative_steps), bool(self.sampler.use_fp64_gumbel),
+            )
         t_ids, t_vals, t_lse = ext.target_sample_sparse_native(
             logits.contiguous(),
             input_batch.expanded_idx_mapping,
@@ -252,9 +287,6 @@ class RejectionSampler:
             ss.top_k.gpu,
             ss.top_p.gpu,
         )
-        sp = _lookup_draft_sparse(draft_logits)
-        d_ids = sp[0] if sp is not None else None
-        d_vals = sp[1] if sp is not None else None
         return ext.sparse_rejection_sample_native(
             t_ids, t_vals, t_lse, d_ids, d_vals,
             draft_sampled, input_batch.cu_num_logits, pos,
