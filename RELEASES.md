@@ -1,8 +1,20 @@
 # vLLM HTR release history
 
+## v0.3.2 — Qwen3.8 Zero-Overlay Manifest & PIECEWISE Capture Hotfix
+
+- **Image:** `ghcr.io/hawgauto/vllm-htr@sha256:726a2b2618141c3986a29a2aef589cffee8221905ede6f6c4fe805d4ac3b99a6` (aliases `ghcr.io/hawgauto/vllm-htr:v0.3.2`, `:latest`)
+- **What's new:** Reconciles all Qwen3.8 zero-overlay manifests & SHA guards left stale by `v0.3.0` (`grouped-bindings.json` 18/18 fixing #17, `ops/qsa.py` `_HTR_QSA_CE_SHA256`, both copies of `htr_qsa.py` `QSA_OPS_SHA256`, `quantized-kv-bindings.json` 5/5, base manifest, `native-policy-bindings.json`, `NATIVE-POLICY-REVISION`, and `installed-files.json`), patches `htr_moe_router_fused.so` against NaN/OOB `topk_ids = 512` during `PIECEWISE` CUDA graph capture (100% bit-exact on finite inputs, identical `gfx1151` ISA metrics), and bakes a permanent zero-overlay parity gate into `htr_runtime/tests/installed/test_release_bindings.py`. Entire `v0.3.1` ERNIE-5.5 stack preserved byte-for-byte.
+- **Details:** [htr_runtime/releases/v0.3.2/README.md](htr_runtime/releases/v0.3.2/README.md)
+
+## v0.3.1 — ERNIE-5.5 Speed Optimization & Probabilistic Sampling Fix
+
+- **Image:** `ghcr.io/hawgauto/vllm-htr@sha256:ecb15ba086dcfcf394bc4dccc9174d89b8a7f6af6f212c2d67e0cf6e74b47a08` (alias `ghcr.io/hawgauto/vllm-htr:v0.3.1`)
+- **What's new:** 5 upgraded `gfx1151` Wave32 native libraries (`hpf5_ernie.so` dual-bucket MoE prefill, `ernie_dsa_attn.so` `bs=256` NVFP4 DSA `v28` WMMA, `ernie_fast_ops.so` zero-JIT `prepare_dflash_inputs_hip` fixing #16 + `29.0 MB` MALL-resident INT4 DSpark Markov + `T=12..24` absorb/UV, `ernie_k5_sp_prefill.so` `M=17..24` GEMV, and `htr_spec_sample.so` exact `top_p`-only sparse rejection `v31` with 0 SGPR spills), auto concurrency-aware Dynamic SD (`k=5/3/2`), `5.0s` debounced idle cache trim, and `OMP_NUM_THREADS=1`. Delivers `+18.4%` to `+60.4%` B=1 Baidu decode, `2.96x` on `top_k=40` (#16), `+13.4%` to `+72.0%` B=2/B=4 throughput, and `-11.8%` multi-turn wall time at `1M NVFP4` (`1.02x @ 1M`).
+- **Details:** [htr_runtime/releases/v0.3.1/README.md](htr_runtime/releases/v0.3.1/README.md)
+
 ## v0.3.0 — The Big Three Release (Qwen3.8 Wave 1–9 RDNA 3.5 Overhaul + ERNIE-5.5 v3 Baidu Defaults)
 
-- **Image:** `ghcr.io/hawgauto/vllm-htr@sha256:ab797be6cca6d85c6d17064a4b0688895d6934487eff89f7b20b5c5abc410553` (aliases `ghcr.io/hawgauto/vllm-htr:v0.3.0`, `:latest`)
+- **Image:** `ghcr.io/hawgauto/vllm-htr@sha256:ab797be6cca6d85c6d17064a4b0688895d6934487eff89f7b20b5c5abc410553` (alias `ghcr.io/hawgauto/vllm-htr:v0.3.0`)
 - **Coordinated ecosystem:** [HTR v0.3.0](https://github.com/HawgAuto/HTR/releases/tag/v0.3.0) + [ERNIE-5.5-Flash-Preview-HTR v3](https://huggingface.co/hstolte/ERNIE-5.5-Flash-Preview-HTR) + [Qwen3.8-Flash-Next-HTR](https://huggingface.co/hstolte/Qwen3.8-Flash-Next-HTR).
 - **Qwen3.8 Wave 1–9 (`1M KV8 + MTP-3 + mbt=4096, AITER=0, 4/4 needles PASS`):** Idle / post-107K GTT `84.98 -> 82.72 / 82.41 GiB` (`-2.27 / -2.57 GiB`), prefill `+8.1%` to `+13.0%` (`1,080–1,121 tok/s`), decode `+4.2%` to `+30.6%` (`66.48 tok/s` @ 20K, `62.00 tok/s` @ 107K), `c=4x6.2K` wall `-8.0%`, pure `c=4` decode `106.95 sum_dc / 92.62 agg_wall tok/s`.
 - **ERNIE-5.5 v3:** Preserves `111.87 GiB` 1M NVFP4 GTT (`v0.2.13` lean pass), updates `htr_runtime/serve_ernie55.sh` to `1M NVFP4` + Baidu published sampling defaults (`temperature=1.0, top_p=0.95, do_sample=true`, dropping `v1` override), verified at `34.44 tok/s` live decode with the bundled `5.14 GiB` K2 DSpark drafter (`draft/`).

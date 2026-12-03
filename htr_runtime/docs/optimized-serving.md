@@ -1,15 +1,19 @@
-# vLLM HTR optimized serving — v0.2.12
+# vLLM HTR optimized serving — v0.3.2
 
-ERNIE no longer loads AITER through the flash-attention import by default and skips the Qwen-only HC overlay. The original investigation estimated 300–400 MiB of host RAM savings from avoiding AITER; it did not measure AITER alone in a matched serving run. AITER remains in the shared image.
-
-Separately, ERNIE-5.5 computes rotary embeddings on demand in the target and DSpark draft. At 1M context, two small frequency vectors replace about 640 MiB of tables. Model weights and Qwen kernels are unchanged. [Release notes and build instructions](../releases/v0.2.12/README.md).
+Current zero-overlay image for **AMD Strix Halo / `gfx1151` (128 GB unified memory)** serving both **ERNIE-5.5-Flash-Preview-HTR v3** and **Qwen3.8-Flash-Next-HTR**:
 
 ```sh
-IMAGE=ghcr.io/hawgauto/vllm-htr@sha256:9969a126168d1a01a210b2dce6842184714a21fe161a6383a97fb73897faaaf6
+IMAGE=ghcr.io/hawgauto/vllm-htr@sha256:726a2b2618141c3986a29a2aef589cffee8221905ede6f6c4fe805d4ac3b99a6
 docker pull "$IMAGE"
 ```
 
-Use this image with the [ERNIE checkpoint’s launch recipe](https://huggingface.co/hstolte/ERNIE-5.5-Flash-Preview-HTR#quick-start). The following sections document earlier profiles.
+Aliases: `ghcr.io/hawgauto/vllm-htr:v0.3.2`, `ghcr.io/hawgauto/vllm-htr:latest`.
+
+- **ERNIE-5.5-Flash-Preview-HTR v3 (`1M NVFP4` + DSpark-5):** Use [`htr_runtime/serve_ernie55.sh`](../serve_ernie55.sh) or the [ERNIE checkpoint launch recipe](https://huggingface.co/hstolte/ERNIE-5.5-Flash-Preview-HTR#quick-start). Includes all `v0.3.1` Wave32 speedups (`+18–60%` B=1, `+13–72%` B=2/B=4, `2.96x` `top_k=40` #16 fix, auto concurrency-aware Dynamic SD, `5.0s` debounced idle cache trim) at `111.8 GiB` GTT (`1.02x @ 1M`).
+- **Qwen3.8-Flash-Next-HTR (`128K` / `1M` `int8_per_token_head` + MTP-3):** Includes all `v0.3.0` Wave 1–9 RDNA 3.5 kernels (`-2.57 GiB` GTT, `+8–13%` prefill, `+4–31%` decode) plus `v0.3.2`'s reconciled zero-overlay manifests (#17) and `PIECEWISE` graph-capture router fix — runs out of the box with zero custom `-e` flags.
+- **Release notes:** [v0.3.2](../releases/v0.3.2/README.md) · [v0.3.1](../releases/v0.3.1/README.md) · [v0.3.0](../releases/v0.3.0/README.md) · [v0.2.12](../releases/v0.2.12/README.md).
+
+The following sections preserve earlier version profiles and historical launch examples.
 
 ## v0.2.8 profile
 

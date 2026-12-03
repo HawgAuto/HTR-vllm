@@ -16,7 +16,7 @@
 # REASONING_PARSER=none or TOOL_CALL_PARSER=none.
 set -euo pipefail
 
-IMAGE="${IMAGE:-ghcr.io/hawgauto/vllm-htr:v0.3.0}"
+IMAGE="${IMAGE:-ghcr.io/hawgauto/vllm-htr:v0.3.2}"
 MODEL="${MODEL:-/home/hawg/models/ERNIE-5.5-Flash-Preview-HTR}"
 WORKSPACE="${WORKSPACE:-/home/hawg/vllm-htr-ernie55-workspace}"
 MODE="${MODE:-dspark5}"

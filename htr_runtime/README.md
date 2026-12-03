@@ -1,6 +1,13 @@
-# vLLM HTR runtime — v0.2.12
+# vLLM HTR runtime — v0.3.2
 
-[ERNIE-5.5 memory savings: AITER and table-free RoPE](releases/v0.2.12/README.md) · [Serving guide](docs/optimized-serving.md). Older profiles below retain their original measurements.
+Current image: `ghcr.io/hawgauto/vllm-htr@sha256:726a2b2618141c3986a29a2aef589cffee8221905ede6f6c4fe805d4ac3b99a6` (`ghcr.io/hawgauto/vllm-htr:v0.3.2`, `:latest`).
+
+- [v0.3.2 Qwen3.8 zero-overlay & PIECEWISE hotfix](releases/v0.3.2/README.md)
+- [v0.3.1 ERNIE-5.5 speed & probabilistic sampling fix](releases/v0.3.1/README.md)
+- [v0.3.0 Qwen3.8 Wave 1–9 + ERNIE-5.5 v3 release notes](releases/v0.3.0/README.md)
+- [Serving guide](docs/optimized-serving.md) · [ERNIE-5.5 launcher](serve_ernie55.sh) · [Release history](../RELEASES.md)
+
+Older sections below retain their original release measurements.
 
 
 [Model and download](https://huggingface.co/hstolte/Qwen3.8-Flash-Next-HTR) · [Native serving guide](docs/optimized-serving.md) · [Older BF16 compatibility guide](docs/RUNNING-v0.2.0.md)

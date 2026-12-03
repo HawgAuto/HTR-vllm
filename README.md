@@ -1,20 +1,48 @@
-# vLLM HTR — v0.3.0
+# vLLM HTR — v0.3.2
 
-Unified native HTR serving for **AMD Strix Halo / `gfx1151` (Radeon 8060S, 128 GB unified memory)** — part of **The Big Three v0.3.0 coordinated release**:
+Unified zero-overlay native HTR serving for **AMD Strix Halo / `gfx1151` (Radeon 8060S, 128 GB unified memory)**, serving both **[ERNIE-5.5-Flash-Preview-HTR v3](https://huggingface.co/hstolte/ERNIE-5.5-Flash-Preview-HTR)** (`558.4 GiB -> 101.87 GiB` + `5.14 GiB` K2 DSpark `draft/`) and **[Qwen3.8-Flash-Next-HTR](https://huggingface.co/hstolte/Qwen3.8-Flash-Next-HTR)** — paired with **[HTR v0.3.0](https://github.com/HawgAuto/HTR/releases/tag/v0.3.0)**.
 
-1. **[HTR v0.3.0](https://github.com/HawgAuto/HTR/releases/tag/v0.3.0)** — Open-source trellis quantization & Multi-Scale (`2K/4K/8K`) BF16 Self-Gen calibration toolkit (`MaCa`, `softp_sq_blend`, `CurveTQ`).
-2. **[ERNIE-5.5-Flash-Preview-HTR v3](https://huggingface.co/hstolte/ERNIE-5.5-Flash-Preview-HTR)** — 100% True BF16 quantization (`558.4 GiB -> 101.87 GiB`) + bundled 3-layer DSpark drafter (`draft/`, `5.14 GiB` K2).
-3. **`vLLM HTR v0.3.0`** (this repo) — Zero-overlay ROCm/RDNA 3.5 container serving both **[ERNIE-5.5-Flash-Preview-HTR v3](https://huggingface.co/hstolte/ERNIE-5.5-Flash-Preview-HTR)** and **[Qwen3.8-Flash-Next-HTR](https://huggingface.co/hstolte/Qwen3.8-Flash-Next-HTR)**.
-
-[v0.3.0 release notes](htr_runtime/releases/v0.3.0/README.md) · [Serving guide](htr_runtime/docs/optimized-serving.md) · [Release history](RELEASES.md)
+[v0.3.2 release notes](htr_runtime/releases/v0.3.2/README.md) · [v0.3.1 ERNIE speed notes](htr_runtime/releases/v0.3.1/README.md) · [v0.3.0 release notes](htr_runtime/releases/v0.3.0/README.md) · [Serving guide](htr_runtime/docs/optimized-serving.md) · [Release history](RELEASES.md)
 
 ```sh
-docker pull ghcr.io/hawgauto/vllm-htr@sha256:ab797be6cca6d85c6d17064a4b0688895d6934487eff89f7b20b5c5abc410553
+docker pull ghcr.io/hawgauto/vllm-htr@sha256:726a2b2618141c3986a29a2aef589cffee8221905ede6f6c4fe805d4ac3b99a6
 ```
 
-Version aliases: `ghcr.io/hawgauto/vllm-htr:v0.3.0`, `ghcr.io/hawgauto/vllm-htr:latest`.
+Version aliases: `ghcr.io/hawgauto/vllm-htr:v0.3.2`, `ghcr.io/hawgauto/vllm-htr:latest`.
 
-## What's new in v0.3.0
+## What's new in v0.3.2
+
+Hotfix release over `v0.3.1` restoring strict zero-overlay parity and `PIECEWISE` CUDA graph capture for **Qwen3.8-Flash-Next-HTR** while preserving the entire **ERNIE-5.5-Flash-Preview-HTR** `v0.3.1` stack byte-for-byte:
+
+- **Reconciled all Qwen3.8 zero-overlay manifests & SHA guards (fixes #17):** Reconciled `grouped-bindings.json` (18/18, `binding_sha256=ccd65d079d1e421d...`), `ops/qsa.py` `_HTR_QSA_CE_SHA256`, both copies of `htr_qsa.py` `QSA_OPS_SHA256`, `quantized-kv-bindings.json` (5/5), `native-policy-bindings.json` + `NATIVE-POLICY-REVISION`, base manifest, and `installed-files.json`.
+- **Hardened `htr_moe_router_fused.so` for `PIECEWISE` CUDA graph capture:** Fixed an out-of-bounds `topk_ids = 512` emission when `PIECEWISE` dummy capture feeds uninitialized/NaN activations (which tripped `htr_moe_serve/plugin.py`'s `< 512` device assertion). Verified 100% bit-exact vs `v0.3.1` across 32 finite cases, 0 OOB/NaN across 28 non-finite cases, and identical `gfx1151` ISA metrics (`V=71/91/55/55`, `w=32`, `0` spills, `0` `v_div_*`, `0` scratch).
+- **Permanent in-build zero-overlay parity gate:** Extended `htr_runtime/tests/installed/test_release_bindings.py` to enforce every binding and hardcoded SHA check with `HTR_ALLOW_OVERLAY` unset during `docker build`. Verified live on `hawg` with the documented Qwen3.8 128k `int8_per_token_head` profile (zero custom flags).
+
+Full details: [v0.3.2 Release Notes](htr_runtime/releases/v0.3.2/README.md) · [GitHub Release `htr-v0.3.2`](https://github.com/HawgAuto/vllm-htr/releases/tag/htr-v0.3.2).
+
+---
+
+## Preserved v0.3.1 baseline (ERNIE-5.5 Speed Optimization & Probabilistic Sampling Fix)
+
+Apples-to-apples zero-overlay `v0.3.0 -> v0.3.1` on `hawg` (128 GB Strix Halo, `nvfp4_ds_mla`, FlashIndexer `H=8`, DSpark-5 probabilistic, `max-num-seqs=4`, `mbt=2048` / `1M` + `mbt=4096` / `128K`):
+
+| Workload | `v0.3.0` (`mbt=2048`) | **`v0.3.1+` (`mbt=2048`)** | **`v0.3.1+` (`mbt=4096`, `128K`)** | Gain vs `v0.3.0` |
+|---|---:|---:|---:|---:|
+| **Cold Prefill 8K / 16K / 32K** | `583.9 / 538.3 / 560.0 tok/s` | **`599.0 / 588.0 / 568.9 tok/s`** | **`619.8 / 617.5 / 605.8 tok/s`** | **`+1.6%` to `+14.7%`** (3/3 needle PASS) |
+| **B=1 `baidu_math` / `baidu_prose`** | `33.42 / 17.36 tok/s` | **`39.58 / 27.85 tok/s`** | — | **`+18.4%` / `+60.4%`** |
+| **B=1 `top_k=40` (no penalties, fixes #16)** | `10.39 tok/s` (`acc=1.00`) | **`30.71 tok/s`** (`acc=2.75`) | — | **`+195.6%` (`2.96x`)** |
+| **B=2 `greedy` / `baidu` (auto Dynamic SD `k=3`)** | `38.99 / 25.77 tok/s` | **`44.22 / 42.23 tok/s`** | — | **`+13.4%` / `+63.9%`** |
+| **B=4 `greedy` / `baidu` (auto Dynamic SD `k=2`)** | `29.44 / 40.45 tok/s` | **`50.63 / 52.33 tok/s`** | — | **`+72.0%` / `+29.4%`** |
+| **Multi-turn 6K** (4 turns, prefix-cached) | `34.75 s` | **`30.66 s`** | — | **`-11.8%` wall** |
+
+- **5 upgraded `gfx1151` Wave32 native libraries:** Adaptive dual-bucket `hpf5_ernie.so`, `bs=256` NVFP4 DSA `v28` WMMA (`ernie_dsa_attn.so`), zero-JIT `prepare_dflash_inputs_hip` (fixes #16) + MALL-resident INT4 DSpark Markov (`29.0 MB`) + `T=12..24` absorb/UV (`ernie_fast_ops.so`), `M=17..24` K=5 GEMV (`ernie_k5_sp_prefill.so`), and exact `top_p`-only sparse rejection `v31` (`htr_spec_sample.so`, `0` SGPR spills).
+- **Runtime upgrades:** Auto concurrency-aware Dynamic SD (`k=5/3/2` for `B=1/2/3+`), debounced `5.0s` idle cache trim (`HTR_IDLE_TRIM_DELAY_S=5.0`), and `OMP_NUM_THREADS=1`.
+
+Full details: [v0.3.1 Release Notes](htr_runtime/releases/v0.3.1/README.md) · [ERNIE55-MANIFEST.json](htr_runtime/ERNIE55-MANIFEST.json) · [GitHub Release `htr-v0.3.1`](https://github.com/HawgAuto/vllm-htr/releases/tag/htr-v0.3.1).
+
+---
+
+## Preserved v0.3.0 baseline
 
 ### 1. Qwen3.8-Flash-Next-HTR — Wave 1–9 RDNA 3.5 Overhaul (`-2.57 GiB` GTT, `+8–13%` Prefill, `+4–31%` Decode)
 Verified E2E Gate #9 (`1M int8_per_token_head KV + MTP-3 + mbt=4096, AITER=0, 4/4 needles PASS`):
