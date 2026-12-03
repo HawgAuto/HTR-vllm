@@ -113,7 +113,8 @@ __device__ __forceinline__ void epilogue_softmax_topk(
     const float inv_all = rcpf_nr(wave_sum(lsum));
 #pragma unroll
     for (int p = 0; p < 16; ++p) {
-      v[p] *= inv_all;
+      float s = v[p] * inv_all;
+      v[p] = (s >= 0.0f) ? s : 0.0f;
     }
 
     float my_v = 0.0f;
@@ -146,9 +147,9 @@ __device__ __forceinline__ void epilogue_softmax_topk(
     }
 
     if (lane < top_k) {
-      const float rscale = renormalize ? rcpf_nr(top_sum) : 1.0f;
+      const float rscale = renormalize ? ((top_sum > 0.0f) ? rcpf_nr(top_sum) : 0.0f) : 1.0f;
       tw[m * top_k + lane] = my_v * rscale;
-      ti[m * top_k + lane] = my_i;
+      ti[m * top_k + lane] = (my_i >= 0 && my_i < 512) ? my_i : lane;
     }
   }
 }

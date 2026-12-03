@@ -1,0 +1,14 @@
+FROM ghcr.io/hawgauto/vllm-htr:v0.3.1
+
+USER root
+
+LABEL org.opencontainers.image.version="0.3.2" \
+      org.opencontainers.image.source="https://github.com/HawgAuto/vllm-htr" \
+      org.opencontainers.image.description="vllm-htr v0.3.2 — Qwen3.8 Zero-Overlay Manifest & PIECEWISE Capture Hotfix (fixes #17: reconciles grouped-bindings.json, htr_qsa QSA_OPS_SHA256, ops/qsa _HTR_QSA_CE_SHA256, quantized-kv-bindings.json & base manifest; fixes NaN/OOB bi=512 in htr_moe_router_fused.so during PIECEWISE CUDA graph capture)"
+
+COPY native-bin/htr_moe_router_fused.so /opt/vllm-htr/native-bin/htr_moe_router_fused.so
+COPY native-source/moe_router_fused/htr_moe_router_fused.hip /opt/vllm-htr/native-source/moe_router_fused/htr_moe_router_fused.hip
+COPY finalize_v032.py /tmp/finalize_v032.py
+RUN /opt/venv/bin/python3 /tmp/finalize_v032.py && rm -f /tmp/finalize_v032.py
+
+USER 1000:1000

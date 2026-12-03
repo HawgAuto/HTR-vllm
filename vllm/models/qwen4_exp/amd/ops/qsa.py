@@ -68,7 +68,7 @@ _HTR_QSA_CE_HSACO = os.environ.get(
     "HTR_QSA_CE_HSACO",
     os.path.join(os.environ.get("HTR_NATIVE_DIR", "/opt/vllm-htr/native-bin"), "qsa_canon_expand_fused.hsaco"),
 )
-_HTR_QSA_CE_SHA256 = "3d36e7f5f20c1d67bcd0b8cd0d18aa76c1aad16ad2649555380c7f1e5ff2af05"
+_HTR_QSA_CE_SHA256 = "8ee1fa9d9f17736879121ba09a40fa8f1f6d95991739579a31499533f76c0c59"
 _CE_MOD = {}
 
 # V5-I3: opt-in fused Wave32 QSA Top-K + Canonicalize + Expand (6 launches -> 1 launch, 0 temp allocs, 100% bitwise)

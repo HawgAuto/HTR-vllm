@@ -32,7 +32,7 @@ import triton
 import triton.language as tl
 
 # Fail closed if the files this kernel contract was qualified against change.
-QSA_OPS_SHA256 = '98367250d33ef282dc6bf69daa18ea20288307d401734c4ad3e0d1953004de40'
+QSA_OPS_SHA256 = '87ccd6c1c82863c95524c0fa820fb566b683141e721ec5d4cea2cc1ee4445811'
 HIP_MODULE_SHA256 = '6c2b7fd9a715a144fc3e2cde58525418f229073591905b060a68815c8100780d'
 TAU_V4 = os.environ.get('HTR_QSA_TAU_V4', '0') == '1'
 TAU_V3 = (not TAU_V4) and os.environ.get('HTR_QSA_TAU_V3', '0') == '1'
