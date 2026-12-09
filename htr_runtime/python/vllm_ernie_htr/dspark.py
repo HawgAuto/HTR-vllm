@@ -35,7 +35,7 @@ from vllm.models.deepseek_v4.common.rope import build_deepseek_v4_rope
 
 from .attention import fold_vha
 from .fast_ops import get_fast_ops
-from .mhc import hc_head_contract, mhc_post
+from .mhc import cast_mhc_fn_bf16, hc_head_contract, mhc_post
 from .model import (
     Ernie5_5DecoderLayer,
     Ernie5_5ParallelLMHead,
@@ -610,4 +610,5 @@ class Ernie5_5DSparkForCausalLM(nn.Module):
 
     def process_weights_after_loading(self) -> None:
         fold_vha(self)
+        cast_mhc_fn_bf16(self)
 

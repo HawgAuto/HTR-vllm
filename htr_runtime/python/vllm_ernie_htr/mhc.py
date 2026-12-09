@@ -181,7 +181,7 @@ def mhc_pre(
             xf = torch.empty((T, hc_mult * hidden_size), dtype=torch.float32, device=residual.device)
             ss = torch.empty((T,), dtype=torch.float32, device=residual.device)
             ext.mhc_post_sq(None, res_flat, None, None, None, xf, ss, False)
-            dots = F.linear(xf, fn)
+            dots = F.linear(xf, fn.float() if fn.dtype != xf.dtype else fn)
             ext.mhc_sinkhorn_norm_from_dots(
                 dots, ss, res_flat, hc_scale, hc_base, nw,
                 post_out, comb_out, layer_in,
@@ -195,7 +195,7 @@ def mhc_pre(
         )
 
     x_f32 = res_flat.reshape(T, hc_mult * hidden_size).float()
-    mixes = F.linear(x_f32, fn) * _ernie_rms_inv(x_f32, rms_eps)
+    mixes = F.linear(x_f32, fn.float() if fn.dtype != x_f32.dtype else fn) * _ernie_rms_inv(x_f32, rms_eps)
 
     pre_mix = torch.sigmoid(mixes[:, :hc_mult] * hc_scale[0] + hc_base[:hc_mult]) + hc_pre_eps
     post_mix = (
@@ -303,7 +303,7 @@ def mhc_fused_post_pre(
             xf = torch.empty((T, hc_mult * hidden_size), dtype=torch.float32, device=residual.device)
             ss = torch.empty((T,), dtype=torch.float32, device=residual.device)
             ext.mhc_post_sq(x_flat, res_flat, pm_in, cm_in, res_out, xf, ss, True)
-            dots = F.linear(xf, fn)
+            dots = F.linear(xf, fn.float() if fn.dtype != xf.dtype else fn)
             ext.mhc_sinkhorn_norm_from_dots(
                 dots, ss, res_out, hc_scale, hc_base, nw,
                 post_out, comb_out, layer_in,
@@ -367,3 +367,22 @@ def hc_head_contract(
     return out.view(*outer_shape, hidden_size)
 
 
+def cast_mhc_fn_bf16(module: torch.nn.Module) -> int:
+    """Cast per-layer hc_attn_fn / hc_ffn_fn weights from FP32 -> BF16 (2x less DRAM & -69 MiB VRAM)."""
+    if os.environ.get("ERNIE_MHC_FN_BF16", "1") != "1":
+        return 0
+    ext = _ext()
+    if ext is None or not getattr(ext, "SUPPORTS_FN_BF16", False):
+        return 0
+    n_cast = 0
+    bytes_saved = 0
+    for mod in module.modules():
+        for attr in ("hc_attn_fn", "hc_ffn_fn"):
+            p = getattr(mod, attr, None)
+            if isinstance(p, torch.nn.Parameter) and p.is_cuda and p.dtype == torch.float32:
+                bytes_saved += p.numel() * 2
+                p.data = p.data.to(torch.bfloat16).contiguous()
+                n_cast += 1
+    if n_cast > 0:
+        print(f"ERNIE_MHC_FN_BF16 active: cast={n_cast} saved={bytes_saved / (1024 * 1024):.2f} MiB", flush=True)
+    return n_cast

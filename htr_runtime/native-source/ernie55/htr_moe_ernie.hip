@@ -446,47 +446,52 @@ __global__ __launch_bounds__(256) void k_e82_moe_ernie(MoeArgs a) {
   }
 }
 
-__global__ void k_moe_plan(const int* __restrict__ ids, int A, int topk, int M, int* __restrict__ grp_e, int* __restrict__ grp_rows,
-                           int* __restrict__ grp_n, int* __restrict__ slot) {
-  const int a = threadIdx.x;
-  if (a >= A) return;
-  const int e = ids[a];
-  int rank = 0;
-  if (e >= 0)
-    for (int b = 0; b < a; ++b) rank += (ids[b] == e);
-  if (e < 0) { grp_e[a] = -1; grp_n[a] = 0; slot[a] = -1; return; }
-  if (rank % M != 0) { grp_e[a] = -1; grp_n[a] = 0; return; }
-  int c = 0;
-  for (int b = a; b < A && c < M; ++b)
-    if (ids[b] == e) { grp_rows[a * M + c] = b / topk; slot[b] = a * M + c; ++c; }
-  grp_e[a] = e; grp_n[a] = c;
-  for (int c2 = c; c2 < M; ++c2) grp_rows[a * M + c2] = 0;
+__global__ __launch_bounds__(256) void k_moe_plan(const int* __restrict__ ids, int A, int topk, int M, int* __restrict__ grp_e, int* __restrict__ grp_rows,
+                                                  int* __restrict__ grp_n, int* __restrict__ slot) {
+  __shared__ int s_ids[1024];
+  for (int a = threadIdx.x; a < A; a += 256) s_ids[a] = ids[a];
+  moe_lds_barrier();
+  for (int a = threadIdx.x; a < A; a += 256) {
+    const int e = s_ids[a];
+    if (e < 0) { grp_e[a] = -1; grp_n[a] = 0; slot[a] = -1; continue; }
+    int rank = 0;
+    for (int b = 0; b < a; ++b) rank += (s_ids[b] == e);
+    if ((rank & (M - 1)) != 0) { grp_e[a] = -1; grp_n[a] = 0; continue; }
+    int c = 0;
+    for (int b = a; b < A && c < M; ++b)
+      if (s_ids[b] == e) { grp_rows[a * M + c] = b / topk; slot[b] = a * M + c; ++c; }
+    grp_e[a] = e; grp_n[a] = c;
+    for (int c2 = c; c2 < M; ++c2) grp_rows[a * M + c2] = 0;
+  }
 }
 
-__global__ void k_moe_plan2(const int* __restrict__ ids, int A, int topk, int M, int* __restrict__ grp_e, int* __restrict__ grp_rows,
-                            int* __restrict__ grp_n, int* __restrict__ slot, int* __restrict__ ng) {
+__global__ __launch_bounds__(256) void k_moe_plan2(const int* __restrict__ ids, int A, int topk, int M, int* __restrict__ grp_e, int* __restrict__ grp_rows,
+                                                   int* __restrict__ grp_n, int* __restrict__ slot, int* __restrict__ ng) {
   __shared__ int s_ng;
-  const int a = threadIdx.x;
-  if (a == 0) s_ng = 0;
-  if (a < A) { grp_e[a] = -1; grp_n[a] = 0; }
+  __shared__ int s_ids[1024];
+  if (threadIdx.x == 0) s_ng = 0;
+  for (int a = threadIdx.x; a < A; a += 256) {
+    s_ids[a] = ids[a];
+    grp_e[a] = -1;
+    grp_n[a] = 0;
+  }
   moe_lds_barrier();
-  if (a < A) {
-    const int e = ids[a];
+  for (int a = threadIdx.x; a < A; a += 256) {
+    const int e = s_ids[a];
+    if (e < 0) { slot[a] = -1; continue; }
     int rank = 0;
-    if (e >= 0)
-      for (int b = 0; b < a; ++b) rank += (ids[b] == e);
-    if (e < 0) { slot[a] = -1; }
-    else if ((rank & (M - 1)) == 0) {
+    for (int b = 0; b < a; ++b) rank += (s_ids[b] == e);
+    if ((rank & (M - 1)) == 0) {
       const int g = atomicAdd(&s_ng, 1);
       int c = 0;
       for (int b = a; b < A && c < M; ++b)
-        if (ids[b] == e) { grp_rows[g * M + c] = b / topk; slot[b] = g * M + c; ++c; }
+        if (s_ids[b] == e) { grp_rows[g * M + c] = b / topk; slot[b] = g * M + c; ++c; }
       grp_e[g] = e; grp_n[g] = c;
       for (int c2 = c; c2 < M; ++c2) grp_rows[g * M + c2] = 0;
     }
   }
   moe_lds_barrier();
-  if (a == 0) ng[0] = s_ng;
+  if (threadIdx.x == 0) ng[0] = s_ng;
 }
 
 __global__ __launch_bounds__(256) void k_moe_combine(const float* __restrict__ dn, const int* __restrict__ slot,
@@ -605,7 +610,7 @@ static void moe_dispatch(int kf, int M, dim3 grid, hipStream_t st, MoeArgs a) {
 std::vector<torch::Tensor> moe_plan(torch::Tensor ids, int64_t M) {
   TORCH_CHECK(ids.dim() == 2 && ids.scalar_type() == torch::kInt32 && ids.is_contiguous() && ids.is_cuda());
   const int T = ids.size(0), topk = ids.size(1), A = T * topk;
-  TORCH_CHECK(A <= 256 && (M == 1 || M == 2 || M == 4 || M == 8));
+  TORCH_CHECK(A <= 1024 && (M == 1 || M == 2 || M == 4 || M == 8));
   auto o = ids.options();
   auto grp_e = torch::empty({A}, o), grp_rows = torch::empty({A, M}, o), grp_n = torch::empty({A}, o), slot = torch::empty({A}, o);
   hipLaunchKernelGGL(k_moe_plan, dim3(1), dim3(256), 0, at::hip::getCurrentHIPStream(),
@@ -617,7 +622,7 @@ std::vector<torch::Tensor> moe_plan(torch::Tensor ids, int64_t M) {
 std::vector<torch::Tensor> moe_plan2(torch::Tensor ids, int64_t M) {
   TORCH_CHECK(ids.dim() == 2 && ids.scalar_type() == torch::kInt32 && ids.is_contiguous() && ids.is_cuda());
   const int T = ids.size(0), topk = ids.size(1), A = T * topk;
-  TORCH_CHECK(A <= 256 && (M == 1 || M == 2 || M == 4 || M == 8));
+  TORCH_CHECK(A <= 1024 && (M == 1 || M == 2 || M == 4 || M == 8));
   auto o = ids.options();
   auto grp_e = torch::empty({A}, o), grp_rows = torch::empty({A, M}, o), grp_n = torch::empty({A}, o), slot = torch::empty({A}, o);
   auto ng = torch::empty({1}, o);
@@ -632,7 +637,7 @@ void moe_plan2_into(torch::Tensor ids, int64_t M,
                     torch::Tensor slot, torch::Tensor ng) {
   TORCH_CHECK(ids.dim() == 2 && ids.scalar_type() == torch::kInt32 && ids.is_contiguous() && ids.is_cuda());
   const int T = ids.size(0), topk = ids.size(1), A = T * topk;
-  TORCH_CHECK(A <= 256 && (M == 1 || M == 2 || M == 4 || M == 8));
+  TORCH_CHECK(A <= 1024 && (M == 1 || M == 2 || M == 4 || M == 8));
   TORCH_CHECK(grp_e.numel() >= A && grp_rows.numel() >= A * M && grp_n.numel() >= A && slot.numel() >= A && ng.numel() >= 1);
   hipLaunchKernelGGL(k_moe_plan2, dim3(1), dim3(256), 0, at::hip::getCurrentHIPStream(),
                      ids.data_ptr<int>(), A, topk, (int)M, grp_e.data_ptr<int>(),

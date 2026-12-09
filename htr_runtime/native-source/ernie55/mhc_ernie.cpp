@@ -33,5 +33,6 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("mhc_post_sq", &launch_mhc_post_sq);
   m.def("mhc_sinkhorn_norm_from_dots", &launch_mhc_sinkhorn_norm_from_dots);
   m.def("hc_head_contract", &launch_hc_head_contract);
+  m.attr("SUPPORTS_FN_BF16") = true;
 }
 

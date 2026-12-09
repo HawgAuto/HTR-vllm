@@ -119,6 +119,14 @@ def maybe_repack_k5_w32soa(qweight: torch.Tensor, *, min_mt: int = 4096, min_nt:
     """In-place bit-exact repack of eligible K=5 tensors (K_in >= 2560) to Wave32-SoA [mt, nt/4, 5, 32]."""
     if not K5_W32SOA:
         return False
+    if os.environ.get("HTR_K5_W32SOA_FORCE", "0") != "1":
+        try:
+            from vllm.config import get_current_vllm_config_or_none
+            _vc = get_current_vllm_config_or_none()
+            if _vc is not None and int(getattr(_vc.scheduler_config, "max_num_seqs", 1) or 1) > 1:
+                return False
+        except Exception:
+            pass
     if is_k5_w32soa(qweight):
         return True
     if (

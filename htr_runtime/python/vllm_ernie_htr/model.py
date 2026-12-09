@@ -54,6 +54,7 @@ from .attention import (
     fold_vha,
 )
 from .mhc import (
+    cast_mhc_fn_bf16,
     hc_head_contract,
     mhc_fused_post_pre,
     mhc_post,
@@ -440,8 +441,10 @@ class Ernie5_5MoE(nn.Module):
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         T = hidden_states.shape[0]
+        _gemv_max_t = int(os.environ.get("ERNIE_ROUTER_GEMV_MAX_T", "15"))
+        _wmma_min_t = int(os.environ.get("ERNIE_ROUTER_WMMA_MIN_T", "129"))
         if (
-            1 <= T <= 16
+            1 <= T <= _gemv_max_t
             and os.environ.get("ERNIE_ROUTER_GEMV_NT", "1") == "1"
             and os.environ.get("ERNIE_BF16_GEMV_NT", "1") == "1"
             and hidden_states.is_cuda
@@ -455,7 +458,7 @@ class Ernie5_5MoE(nn.Module):
             else:
                 logits, _ = self.gate(hidden_states)
         elif (
-            T > 16
+            T >= _wmma_min_t
             and os.environ.get("ERNIE_ROUTER_GEMM_WMMA", "1") == "1"
             and hidden_states.is_cuda
             and hidden_states.dtype == torch.bfloat16
@@ -470,6 +473,14 @@ class Ernie5_5MoE(nn.Module):
                 )
             else:
                 logits, _ = self.gate(hidden_states)
+        elif (
+            hidden_states.is_cuda
+            and hidden_states.dtype == torch.bfloat16
+            and self.gate.weight.dtype == torch.bfloat16
+        ):
+            # Mid-batch (16 <= T <= 128): rocBLAS BF16 GEMM (2.64 ms vs 12.70 ms custom WMMA)
+            # Cast [T, 1024] output to FP32 so fops.fused_route fires.
+            logits = torch.nn.functional.linear(hidden_states, self.gate.weight).float()
         else:
             logits, _ = self.gate(hidden_states)
         topk_weights, topk_ids = _ernie5_5_route(
@@ -966,6 +977,7 @@ class Ernie5_5ForCausalLM(nn.Module, SupportsPP, SupportsEagle3):
 
     def process_weights_after_loading(self) -> None:
         fold_vha(self)
+        cast_mhc_fn_bf16(self)
         # Pre-size vLLM WorkspaceManager ONCE before lock_workspace() so HPF5 prefill,
         # wo_a prefill, and sparse indexer logits all share ONE buffer (~331 MiB vs 587 MiB).
         try:

@@ -26,7 +26,7 @@ TOPK = 10
 MAX_M = int(os.environ.get("ERNIE_HTR_MOE_MAX_M", "8"))
 if MAX_M not in (1, 2, 4, 8):
     MAX_M = 8
-MAXT = 25
+MAXT = int(os.environ.get("ERNIE_HTR_MOE_MAXT_CAP", "48"))
 SC_STRIDE = 6144   # w1 2048 | w3 2048 | w2 2048
 SV_STRIDE = 768    # w1 256  | w3 256  | w2 256
 SU_STRIDE = 512    # w1/w3 256 | w2 256
@@ -37,7 +37,7 @@ BPS_DN = int(os.environ.get("ERNIE_HTR_MOE_BPS_DN", "8"))
 BPS_GU_K2 = int(os.environ.get("ERNIE_HTR_MOE_BPS_GU_K2", "4"))
 BPS_DN_K2 = int(os.environ.get("ERNIE_HTR_MOE_BPS_DN_K2", "4"))
 SPAD3 = int(os.environ.get("ERNIE_HTR_MOE_SPAD3", "0"))
-PREFILL_CUT = int(os.environ.get("ERNIE_HTR_MOE_PREFILL_CUT", "32"))
+PREFILL_CUT = int(os.environ.get("ERNIE_HTR_MOE_PREFILL_CUT", "48"))
 PREFILL_TILE_E = int(os.environ.get("ERNIE_HTR_MOE_TILE_E", "16"))
 USE_HPF5 = os.environ.get("ERNIE_HPF5_PREFILL", "1") == "1"
 _HPF5_BMW_ENV = os.environ.get("ERNIE_HPF5_BMW")
@@ -368,9 +368,9 @@ class Ernie5_5HTRRoutedExperts(nn.Module):
         #   T<=1280: bmw=32 (1x4 V=110 + 256B coalesced epilogue, nt=0 -> 1.22x vs v27);
         #   T<=2560: bmw=64 (708 ms/1K); T>2560: bmw=128 (660 ms/1K)
         if _HPF5_BMW_ENV is not None:
-            bmw = 32 if T <= 128 else HPF5_BMW
+            bmw = 32 if T <= 1280 else HPF5_BMW
         else:
-            bmw = 32 if T <= 128 else 128
+            bmw = 32 if T <= 1280 else 128
         nt_use = HPF5_NT
         if self._shared_su_layer is None:
             su_mat = self.su.view(self.num_experts, SU_STRIDE)[:, : (MOE_H // 8)]

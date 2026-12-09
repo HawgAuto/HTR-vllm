@@ -67,13 +67,13 @@ __device__ __forceinline__ float fast_sigmoid(float x) {
 // DO_POST=0: mhc_pre only (reads residual directly, no write)
 // Grid: (32, T), Block: 256 (8 waves of 32)
 // ---------------------------------------------------------------------------
-template <int DO_POST>
+template <int DO_POST, int FN_BF16 = 0>
 __global__ __launch_bounds__(256) void k_mhc_post_dot_4096(
     const uint16_t* __restrict__ x,          // [T, 4096] bf16 (only used if DO_POST)
     const uint16_t* __restrict__ res_in,     // [T, 4, 4096] bf16
     const float* __restrict__ post_mix,      // [T, 4] fp32 (only used if DO_POST)
     const float* __restrict__ comb_mix,      // [T, 4, 4] fp32 (only used if DO_POST)
-    const float* __restrict__ fn,            // [24, 16384] fp32
+    const void* __restrict__ fn_v,           // [24, 16384] fp32 or bf16
     uint16_t* __restrict__ res_out,          // [T, 4, 4096] bf16 (only written if DO_POST)
     float* __restrict__ part                 // [T, 32, 25] fp32 (0..23: dots, 24: ss)
 ) {
@@ -150,12 +150,24 @@ __global__ __launch_bounds__(256) void k_mhc_post_dot_4096(
   for (int j = 0; j < 4; ++j) {
     const f4v rv = *reinterpret_cast<const f4v*>(&s_rf[j][lane * 4]);
     const size_t col_off = (size_t)j * H + h0 + lane * 4;
-    const f4v w0 = __builtin_nontemporal_load(reinterpret_cast<const f4v*>(fn + (size_t)(m0 + 0) * (HC * H) + col_off));
-    const f4v w1 = __builtin_nontemporal_load(reinterpret_cast<const f4v*>(fn + (size_t)(m0 + 1) * (HC * H) + col_off));
-    const f4v w2 = __builtin_nontemporal_load(reinterpret_cast<const f4v*>(fn + (size_t)(m0 + 2) * (HC * H) + col_off));
-    acc0 = fmaf(w0.x, rv.x, fmaf(w0.y, rv.y, fmaf(w0.z, rv.z, fmaf(w0.w, rv.w, acc0))));
-    acc1 = fmaf(w1.x, rv.x, fmaf(w1.y, rv.y, fmaf(w1.z, rv.z, fmaf(w1.w, rv.w, acc1))));
-    acc2 = fmaf(w2.x, rv.x, fmaf(w2.y, rv.y, fmaf(w2.z, rv.z, fmaf(w2.w, rv.w, acc2))));
+    if constexpr (FN_BF16) {
+      const uint16_t* fnb = reinterpret_cast<const uint16_t*>(fn_v);
+      const uint2 rb = make_uint2(f32_to_bf16x2_rne(rv.x, rv.y), f32_to_bf16x2_rne(rv.z, rv.w));
+      const u2v w0 = __builtin_nontemporal_load(reinterpret_cast<const u2v*>(fnb + (size_t)(m0 + 0) * (HC * H) + col_off));
+      const u2v w1 = __builtin_nontemporal_load(reinterpret_cast<const u2v*>(fnb + (size_t)(m0 + 1) * (HC * H) + col_off));
+      const u2v w2 = __builtin_nontemporal_load(reinterpret_cast<const u2v*>(fnb + (size_t)(m0 + 2) * (HC * H) + col_off));
+      acc0 = bf16_dot2(w0.y, rb.y, bf16_dot2(w0.x, rb.x, acc0));
+      acc1 = bf16_dot2(w1.y, rb.y, bf16_dot2(w1.x, rb.x, acc1));
+      acc2 = bf16_dot2(w2.y, rb.y, bf16_dot2(w2.x, rb.x, acc2));
+    } else {
+      const float* fn = reinterpret_cast<const float*>(fn_v);
+      const f4v w0 = __builtin_nontemporal_load(reinterpret_cast<const f4v*>(fn + (size_t)(m0 + 0) * (HC * H) + col_off));
+      const f4v w1 = __builtin_nontemporal_load(reinterpret_cast<const f4v*>(fn + (size_t)(m0 + 1) * (HC * H) + col_off));
+      const f4v w2 = __builtin_nontemporal_load(reinterpret_cast<const f4v*>(fn + (size_t)(m0 + 2) * (HC * H) + col_off));
+      acc0 = fmaf(w0.x, rv.x, fmaf(w0.y, rv.y, fmaf(w0.z, rv.z, fmaf(w0.w, rv.w, acc0))));
+      acc1 = fmaf(w1.x, rv.x, fmaf(w1.y, rv.y, fmaf(w1.z, rv.z, fmaf(w1.w, rv.w, acc1))));
+      acc2 = fmaf(w2.x, rv.x, fmaf(w2.y, rv.y, fmaf(w2.z, rv.z, fmaf(w2.w, rv.w, acc2))));
+    }
   }
   acc0 = wave_sum(acc0);
   acc1 = wave_sum(acc1);
@@ -180,13 +192,13 @@ __global__ __launch_bounds__(256) void k_mhc_post_dot_4096(
 //     and completely eliminates the 134 MB xf FP32 DRAM round-trip (saves 23.1 GB per 2048-tok prefill!)
 // Grid: (32, ceil(T / BT)), Block: 256 (8 Wave32s)
 // ---------------------------------------------------------------------------
-template <int DO_POST, int BT, int NT_FN, int NT_IN = 0>
+template <int DO_POST, int BT, int NT_FN, int NT_IN = 0, int FN_BF16 = 0>
 __global__ __launch_bounds__(256) void k_mhc_post_dot_4096_tiled(
     const uint16_t* __restrict__ x,          // [T, 4096] bf16 (only used if DO_POST)
     const uint16_t* __restrict__ res_in,     // [T, 4, 4096] bf16
     const float* __restrict__ post_mix,      // [T, 4] fp32 (only used if DO_POST)
     const float* __restrict__ comb_mix,      // [T, 4, 4] fp32 (only used if DO_POST)
-    const float* __restrict__ fn,            // [24, 16384] fp32
+    const void* __restrict__ fn_v,           // [24, 16384] fp32 or bf16
     uint16_t* __restrict__ res_out,          // [T, 4, 4096] bf16 (only written if DO_POST)
     float* __restrict__ part,                // [T, 32, 25] fp32
     int T
@@ -287,24 +299,45 @@ __global__ __launch_bounds__(256) void k_mhc_post_dot_4096_tiled(
 #pragma unroll 1
   for (int j = 0; j < 4; ++j) {
     const size_t col_off = (size_t)j * H + h;
-    const f4v* p0 = reinterpret_cast<const f4v*>(fn + (size_t)(m0 + 0) * (HC * H) + col_off);
-    const f4v* p1 = reinterpret_cast<const f4v*>(fn + (size_t)(m0 + 1) * (HC * H) + col_off);
-    const f4v* p2 = reinterpret_cast<const f4v*>(fn + (size_t)(m0 + 2) * (HC * H) + col_off);
-    const f4v w0 = NT_FN ? __builtin_nontemporal_load(p0) : *p0;
-    const f4v w1 = NT_FN ? __builtin_nontemporal_load(p1) : *p1;
-    const f4v w2 = NT_FN ? __builtin_nontemporal_load(p2) : *p2;
+    if constexpr (FN_BF16) {
+      const uint16_t* fnb = reinterpret_cast<const uint16_t*>(fn_v);
+      const u2v* p0 = reinterpret_cast<const u2v*>(fnb + (size_t)(m0 + 0) * (HC * H) + col_off);
+      const u2v* p1 = reinterpret_cast<const u2v*>(fnb + (size_t)(m0 + 1) * (HC * H) + col_off);
+      const u2v* p2 = reinterpret_cast<const u2v*>(fnb + (size_t)(m0 + 2) * (HC * H) + col_off);
+      const u2v w0 = NT_FN ? __builtin_nontemporal_load(p0) : *p0;
+      const u2v w1 = NT_FN ? __builtin_nontemporal_load(p1) : *p1;
+      const u2v w2 = NT_FN ? __builtin_nontemporal_load(p2) : *p2;
 #pragma unroll
-    for (int bt = 0; bt < BT; ++bt) {
-      const uint2 rb = *reinterpret_cast<const uint2*>(&s_rb[bt][j][lane * 2]);
-      const float r0 = __uint_as_float((rb.x & 0xFFFFu) << 16);
-      const float r1 = __uint_as_float(rb.x & 0xFFFF0000u);
-      const float r2 = __uint_as_float((rb.y & 0xFFFFu) << 16);
-      const float r3 = __uint_as_float(rb.y & 0xFFFF0000u);
-      acc0[bt] = fmaf(w0.x, r0, fmaf(w0.y, r1, fmaf(w0.z, r2, fmaf(w0.w, r3, acc0[bt]))));
-      acc1[bt] = fmaf(w1.x, r0, fmaf(w1.y, r1, fmaf(w1.z, r2, fmaf(w1.w, r3, acc1[bt]))));
-      acc2[bt] = fmaf(w2.x, r0, fmaf(w2.y, r1, fmaf(w2.z, r2, fmaf(w2.w, r3, acc2[bt]))));
-      if constexpr (BT >= 8) {
-        if ((bt & 3) == 3) __builtin_amdgcn_sched_barrier(0);
+      for (int bt = 0; bt < BT; ++bt) {
+        const uint2 rb = *reinterpret_cast<const uint2*>(&s_rb[bt][j][lane * 2]);
+        acc0[bt] = bf16_dot2(w0.y, rb.y, bf16_dot2(w0.x, rb.x, acc0[bt]));
+        acc1[bt] = bf16_dot2(w1.y, rb.y, bf16_dot2(w1.x, rb.x, acc1[bt]));
+        acc2[bt] = bf16_dot2(w2.y, rb.y, bf16_dot2(w2.x, rb.x, acc2[bt]));
+        if constexpr (BT >= 8) {
+          if ((bt & 3) == 3) __builtin_amdgcn_sched_barrier(0);
+        }
+      }
+    } else {
+      const float* fn = reinterpret_cast<const float*>(fn_v);
+      const f4v* p0 = reinterpret_cast<const f4v*>(fn + (size_t)(m0 + 0) * (HC * H) + col_off);
+      const f4v* p1 = reinterpret_cast<const f4v*>(fn + (size_t)(m0 + 1) * (HC * H) + col_off);
+      const f4v* p2 = reinterpret_cast<const f4v*>(fn + (size_t)(m0 + 2) * (HC * H) + col_off);
+      const f4v w0 = NT_FN ? __builtin_nontemporal_load(p0) : *p0;
+      const f4v w1 = NT_FN ? __builtin_nontemporal_load(p1) : *p1;
+      const f4v w2 = NT_FN ? __builtin_nontemporal_load(p2) : *p2;
+#pragma unroll
+      for (int bt = 0; bt < BT; ++bt) {
+        const uint2 rb = *reinterpret_cast<const uint2*>(&s_rb[bt][j][lane * 2]);
+        const float r0 = __uint_as_float((rb.x & 0xFFFFu) << 16);
+        const float r1 = __uint_as_float(rb.x & 0xFFFF0000u);
+        const float r2 = __uint_as_float((rb.y & 0xFFFFu) << 16);
+        const float r3 = __uint_as_float(rb.y & 0xFFFF0000u);
+        acc0[bt] = fmaf(w0.x, r0, fmaf(w0.y, r1, fmaf(w0.z, r2, fmaf(w0.w, r3, acc0[bt]))));
+        acc1[bt] = fmaf(w1.x, r0, fmaf(w1.y, r1, fmaf(w1.z, r2, fmaf(w1.w, r3, acc1[bt]))));
+        acc2[bt] = fmaf(w2.x, r0, fmaf(w2.y, r1, fmaf(w2.z, r2, fmaf(w2.w, r3, acc2[bt]))));
+        if constexpr (BT >= 8) {
+          if ((bt & 3) == 3) __builtin_amdgcn_sched_barrier(0);
+        }
       }
     }
     __builtin_amdgcn_sched_barrier(0);
@@ -335,13 +368,13 @@ __global__ __launch_bounds__(256) void k_mhc_post_dot_4096_tiled(
 //   - BT=8 -> LDS=16,416 B, V<=88 -> 7 WGs/WGP = 56 waves/WGP, ZERO spills!
 //   - Keeps res_out (16 MiB/chunk=512) warm in 32 MiB MALL for Kernel 2 when NT_OUT=0 (or NT_OUT=1 via env toggle)
 // ---------------------------------------------------------------------------
-template <int DO_POST, int BT, int NT_IN, int NT_OUT>
+template <int DO_POST, int BT, int NT_IN, int NT_OUT, int FN_BF16 = 0>
 __global__ __launch_bounds__(256) void k_mhc_post_dot_4096_u4v_g16(
     const uint16_t* __restrict__ x,          // [T, 4096] bf16 (only used if DO_POST)
     const uint16_t* __restrict__ res_in,     // [T, 4, 4096] bf16
     const float* __restrict__ post_mix,      // [T, 4] fp32 (only used if DO_POST)
     const float* __restrict__ comb_mix,      // [T, 4, 4] fp32 (only used if DO_POST)
-    const float* __restrict__ fn,            // [24, 16384] fp32
+    const void* __restrict__ fn_v,           // [24, 16384] fp32 or bf16
     uint16_t* __restrict__ res_out,          // [T, 4, 4096] bf16 (only written if DO_POST)
     float* __restrict__ part,                // [T, 16, 25] fp32
     int T
@@ -448,30 +481,46 @@ __global__ __launch_bounds__(256) void k_mhc_post_dot_4096_u4v_g16(
 #pragma unroll 1
   for (int j = 0; j < 4; ++j) {
     const size_t col_off = (size_t)j * H + h;
-    const f4v w0a = *reinterpret_cast<const f4v*>(fn + (size_t)(m0 + 0) * (HC * H) + col_off + 0);
-    const f4v w0b = *reinterpret_cast<const f4v*>(fn + (size_t)(m0 + 0) * (HC * H) + col_off + 4);
-    const f4v w1a = *reinterpret_cast<const f4v*>(fn + (size_t)(m0 + 1) * (HC * H) + col_off + 0);
-    const f4v w1b = *reinterpret_cast<const f4v*>(fn + (size_t)(m0 + 1) * (HC * H) + col_off + 4);
-    const f4v w2a = *reinterpret_cast<const f4v*>(fn + (size_t)(m0 + 2) * (HC * H) + col_off + 0);
-    const f4v w2b = *reinterpret_cast<const f4v*>(fn + (size_t)(m0 + 2) * (HC * H) + col_off + 4);
+    if constexpr (FN_BF16) {
+      const uint16_t* fnb = reinterpret_cast<const uint16_t*>(fn_v);
+      const u4v w0 = *reinterpret_cast<const u4va*>(fnb + (size_t)(m0 + 0) * (HC * H) + col_off);
+      const u4v w1 = *reinterpret_cast<const u4va*>(fnb + (size_t)(m0 + 1) * (HC * H) + col_off);
+      const u4v w2 = *reinterpret_cast<const u4va*>(fnb + (size_t)(m0 + 2) * (HC * H) + col_off);
 #pragma unroll
-    for (int bt = 0; bt < BT; ++bt) {
-      const u4v rb = *reinterpret_cast<const u4va*>(&s_rb[bt][j][lane * 4]);
-      const float r0 = __uint_as_float((rb.x & 0xFFFFu) << 16);
-      const float r1 = __uint_as_float(rb.x & 0xFFFF0000u);
-      const float r2 = __uint_as_float((rb.y & 0xFFFFu) << 16);
-      const float r3 = __uint_as_float(rb.y & 0xFFFF0000u);
-      const float r4 = __uint_as_float((rb.z & 0xFFFFu) << 16);
-      const float r5 = __uint_as_float(rb.z & 0xFFFF0000u);
-      const float r6 = __uint_as_float((rb.w & 0xFFFFu) << 16);
-      const float r7 = __uint_as_float(rb.w & 0xFFFF0000u);
-      acc0[bt] = fmaf(w0a.x, r0, fmaf(w0a.y, r1, fmaf(w0a.z, r2, fmaf(w0a.w, r3, acc0[bt]))));
-      acc0[bt] = fmaf(w0b.x, r4, fmaf(w0b.y, r5, fmaf(w0b.z, r6, fmaf(w0b.w, r7, acc0[bt]))));
-      acc1[bt] = fmaf(w1a.x, r0, fmaf(w1a.y, r1, fmaf(w1a.z, r2, fmaf(w1a.w, r3, acc1[bt]))));
-      acc1[bt] = fmaf(w1b.x, r4, fmaf(w1b.y, r5, fmaf(w1b.z, r6, fmaf(w1b.w, r7, acc1[bt]))));
-      acc2[bt] = fmaf(w2a.x, r0, fmaf(w2a.y, r1, fmaf(w2a.z, r2, fmaf(w2a.w, r3, acc2[bt]))));
-      acc2[bt] = fmaf(w2b.x, r4, fmaf(w2b.y, r5, fmaf(w2b.z, r6, fmaf(w2b.w, r7, acc2[bt]))));
-      if ((bt & 3) == 3) __builtin_amdgcn_sched_barrier(0);
+      for (int bt = 0; bt < BT; ++bt) {
+        const u4v rb = *reinterpret_cast<const u4va*>(&s_rb[bt][j][lane * 4]);
+        acc0[bt] = bf16_dot2(w0.w, rb.w, bf16_dot2(w0.z, rb.z, bf16_dot2(w0.y, rb.y, bf16_dot2(w0.x, rb.x, acc0[bt]))));
+        acc1[bt] = bf16_dot2(w1.w, rb.w, bf16_dot2(w1.z, rb.z, bf16_dot2(w1.y, rb.y, bf16_dot2(w1.x, rb.x, acc1[bt]))));
+        acc2[bt] = bf16_dot2(w2.w, rb.w, bf16_dot2(w2.z, rb.z, bf16_dot2(w2.y, rb.y, bf16_dot2(w2.x, rb.x, acc2[bt]))));
+        if ((bt & 3) == 3) __builtin_amdgcn_sched_barrier(0);
+      }
+    } else {
+      const float* fn = reinterpret_cast<const float*>(fn_v);
+      const f4v w0a = *reinterpret_cast<const f4v*>(fn + (size_t)(m0 + 0) * (HC * H) + col_off + 0);
+      const f4v w0b = *reinterpret_cast<const f4v*>(fn + (size_t)(m0 + 0) * (HC * H) + col_off + 4);
+      const f4v w1a = *reinterpret_cast<const f4v*>(fn + (size_t)(m0 + 1) * (HC * H) + col_off + 0);
+      const f4v w1b = *reinterpret_cast<const f4v*>(fn + (size_t)(m0 + 1) * (HC * H) + col_off + 4);
+      const f4v w2a = *reinterpret_cast<const f4v*>(fn + (size_t)(m0 + 2) * (HC * H) + col_off + 0);
+      const f4v w2b = *reinterpret_cast<const f4v*>(fn + (size_t)(m0 + 2) * (HC * H) + col_off + 4);
+#pragma unroll
+      for (int bt = 0; bt < BT; ++bt) {
+        const u4v rb = *reinterpret_cast<const u4va*>(&s_rb[bt][j][lane * 4]);
+        const float r0 = __uint_as_float((rb.x & 0xFFFFu) << 16);
+        const float r1 = __uint_as_float(rb.x & 0xFFFF0000u);
+        const float r2 = __uint_as_float((rb.y & 0xFFFFu) << 16);
+        const float r3 = __uint_as_float(rb.y & 0xFFFF0000u);
+        const float r4 = __uint_as_float((rb.z & 0xFFFFu) << 16);
+        const float r5 = __uint_as_float(rb.z & 0xFFFF0000u);
+        const float r6 = __uint_as_float((rb.w & 0xFFFFu) << 16);
+        const float r7 = __uint_as_float(rb.w & 0xFFFF0000u);
+        acc0[bt] = fmaf(w0a.x, r0, fmaf(w0a.y, r1, fmaf(w0a.z, r2, fmaf(w0a.w, r3, acc0[bt]))));
+        acc0[bt] = fmaf(w0b.x, r4, fmaf(w0b.y, r5, fmaf(w0b.z, r6, fmaf(w0b.w, r7, acc0[bt]))));
+        acc1[bt] = fmaf(w1a.x, r0, fmaf(w1a.y, r1, fmaf(w1a.z, r2, fmaf(w1a.w, r3, acc1[bt]))));
+        acc1[bt] = fmaf(w1b.x, r4, fmaf(w1b.y, r5, fmaf(w1b.z, r6, fmaf(w1b.w, r7, acc1[bt]))));
+        acc2[bt] = fmaf(w2a.x, r0, fmaf(w2a.y, r1, fmaf(w2a.z, r2, fmaf(w2a.w, r3, acc2[bt]))));
+        acc2[bt] = fmaf(w2b.x, r4, fmaf(w2b.y, r5, fmaf(w2b.z, r6, fmaf(w2b.w, r7, acc2[bt]))));
+        if ((bt & 3) == 3) __builtin_amdgcn_sched_barrier(0);
+      }
     }
     __builtin_amdgcn_sched_barrier(0);
   }
@@ -898,33 +947,41 @@ __global__ __launch_bounds__(256) void k_hc_head_contract_4096(
 // ---------------------------------------------------------------------------
 // Host launchers
 // ---------------------------------------------------------------------------
+template <int DO_POST, int FN_BF16>
+static void dispatch_mhc_post_dot_t(
+    int T, hipStream_t stream,
+    const uint16_t* xp, const uint16_t* rp, const float* pmp, const float* cmp,
+    const void* fnp, uint16_t* rop, float* partp) {
+  if (T == 1) {
+    hipLaunchKernelGGL(
+        (k_mhc_post_dot_4096<DO_POST, FN_BF16>), dim3(32, 1), dim3(256), 0, stream,
+        xp, rp, pmp, cmp, fnp, rop, partp);
+  } else if (T <= 4) {
+    hipLaunchKernelGGL(
+        (k_mhc_post_dot_4096_tiled<DO_POST, 4, 1, 0, FN_BF16>), dim3(32, 1), dim3(256), 0, stream,
+        xp, rp, pmp, cmp, fnp, rop, partp, T);
+  } else if (T <= 8) {
+    hipLaunchKernelGGL(
+        (k_mhc_post_dot_4096_tiled<DO_POST, 8, 1, 0, FN_BF16>), dim3(32, 1), dim3(256), 0, stream,
+        xp, rp, pmp, cmp, fnp, rop, partp, T);
+  } else if (T <= 16) {
+    hipLaunchKernelGGL(
+        (k_mhc_post_dot_4096_tiled<DO_POST, 16, 1, 0, FN_BF16>), dim3(32, 1), dim3(256), 0, stream,
+        xp, rp, pmp, cmp, fnp, rop, partp, T);
+  } else {
+    hipLaunchKernelGGL(
+        (k_mhc_post_dot_4096_u4v_g16<DO_POST, 8, 1, 0, FN_BF16>), dim3(16, (T + 7) / 8), dim3(256), 0, stream,
+        xp, rp, pmp, cmp, fnp, rop, partp, T);
+  }
+}
+
 template <int DO_POST>
 static void dispatch_mhc_post_dot(
     int T, hipStream_t stream,
     const uint16_t* xp, const uint16_t* rp, const float* pmp, const float* cmp,
-    const float* fnp, uint16_t* rop, float* partp) {
-  if (T == 1) {
-    hipLaunchKernelGGL(
-        (k_mhc_post_dot_4096<DO_POST>), dim3(32, 1), dim3(256), 0, stream,
-        xp, rp, pmp, cmp, fnp, rop, partp);
-  } else if (T <= 4) {
-    hipLaunchKernelGGL(
-        (k_mhc_post_dot_4096_tiled<DO_POST, 4, 1>), dim3(32, 1), dim3(256), 0, stream,
-        xp, rp, pmp, cmp, fnp, rop, partp, T);
-  } else if (T <= 8) {
-    hipLaunchKernelGGL(
-        (k_mhc_post_dot_4096_tiled<DO_POST, 8, 1>), dim3(32, 1), dim3(256), 0, stream,
-        xp, rp, pmp, cmp, fnp, rop, partp, T);
-  } else if (T <= 16) {
-    hipLaunchKernelGGL(
-        (k_mhc_post_dot_4096_tiled<DO_POST, 16, 1>), dim3(32, 1), dim3(256), 0, stream,
-        xp, rp, pmp, cmp, fnp, rop, partp, T);
-  } else {
-    // Wave 59A Prefill T >= 17: 16B u4v g16 BT=8 (7 WGs/WGP = 56 waves/WGP, 2x smaller part, cached res_out in 32 MiB MALL for K2)
-    hipLaunchKernelGGL(
-        (k_mhc_post_dot_4096_u4v_g16<DO_POST, 8, 1, 0>), dim3(16, (T + 7) / 8), dim3(256), 0, stream,
-        xp, rp, pmp, cmp, fnp, rop, partp, T);
-  }
+    const void* fnp, bool fn_bf16, uint16_t* rop, float* partp) {
+  if (fn_bf16) dispatch_mhc_post_dot_t<DO_POST, 1>(T, stream, xp, rp, pmp, cmp, fnp, rop, partp);
+  else         dispatch_mhc_post_dot_t<DO_POST, 0>(T, stream, xp, rp, pmp, cmp, fnp, rop, partp);
 }
 
 void launch_mhc_fused_post_pre_decode(
@@ -947,7 +1004,8 @@ void launch_mhc_fused_post_pre_decode(
   const uint16_t* rp_base = reinterpret_cast<const uint16_t*>(res_in.data_ptr());
   const float* pm_base = do_post ? post_mix.data_ptr<float>() : nullptr;
   const float* cm_base = do_post ? comb_mix.data_ptr<float>() : nullptr;
-  const float* fn_p = fn.data_ptr<float>();
+  const bool fn_bf16 = (fn.scalar_type() == torch::kBFloat16);
+  const void* fn_p = fn.data_ptr();
   const float* sc_p = hc_scale.data_ptr<float>();
   const float* bs_p = hc_base.data_ptr<float>();
   const uint16_t* nw_p = norm_w.has_value() ? reinterpret_cast<const uint16_t*>(norm_w->data_ptr()) : nullptr;
@@ -966,10 +1024,10 @@ void launch_mhc_fused_post_pre_decode(
           tc, stream,
           xp_base + (size_t)t0 * 4096, rp,
           pm_base + (size_t)t0 * 4, cm_base + (size_t)t0 * 16,
-          fn_p, ro, part_p);
+          fn_p, fn_bf16, ro, part_p);
     } else {
       dispatch_mhc_post_dot<0>(
-          tc, stream, nullptr, rp, nullptr, nullptr, fn_p, nullptr, part_p);
+          tc, stream, nullptr, rp, nullptr, nullptr, fn_p, fn_bf16, nullptr, part_p);
     }
     const uint16_t* rcur = do_post ? ro : rp;
     if (tc >= 17) {
