@@ -6,6 +6,7 @@ namespace {
 static constexpr int NT = 256;
 static constexpr int NW = 8;
 static constexpr int MAX_K = 512;
+static constexpr int MAX_CAND = 1024;
 
 __device__ __forceinline__ uint32_t f32_to_ord(float x) {
   uint32_t u = __float_as_uint(x);
@@ -13,11 +14,6 @@ __device__ __forceinline__ uint32_t f32_to_ord(float x) {
   if ((u & 0x7FFFFFFFu) > 0x7F800000u) return 0u;
   if (u == 0x80000000u) u = 0u;
   return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
-}
-
-__device__ __forceinline__ float ord_to_f32(uint32_t o) {
-  uint32_t u = (o & 0x80000000u) ? (o & 0x7FFFFFFFu) : ~o;
-  return __uint_as_float(u);
 }
 
 __device__ __forceinline__ uint32_t wave_sum_u32(uint32_t v) {
@@ -64,9 +60,9 @@ __device__ __forceinline__ int lower_bound_lds(const int32_t* arr, int n, int va
 }
 
 // Find descending bin in hist[0..NBINS-1] containing 1-based rank `rem`.
-// NBINS must be 2048 (8 bins/thread) or 1024 (4 bins/thread).
+// NBINS must be 2048 (8 bins/thread), 1024 (4 bins/thread), 256 (1/thread), or 128 (tid<128).
 template <int NBINS>
-__device__ __forceinline__ void find_radix_bin(
+__device__ __forceinline__ void find_radix_bin_desc(
     const uint32_t* __restrict__ hist,
     uint32_t rem,
     int tid, int wv, int lane,
@@ -74,19 +70,20 @@ __device__ __forceinline__ void find_radix_bin(
     uint32_t* __restrict__ s_out_bin,
     uint32_t* __restrict__ s_out_rem,
     uint32_t* __restrict__ s_out_cnt) {
-  constexpr int BPT = NBINS / NT;  // 8 for 2048, 4 for 1024
-  // Thread `tid` owns descending bins: b_hi = NBINS - 1 - tid * BPT down to b_hi - (BPT - 1)
-  const int b_hi = NBINS - 1 - tid * BPT;
-  uint32_t local_sum = 0;
+  uint32_t local_sum = 0u;
+  if constexpr (NBINS >= NT) {
+    constexpr int BPT = NBINS / NT;
+    const int b_hi = NBINS - 1 - tid * BPT;
 #pragma unroll
-  for (int k = 0; k < BPT; ++k) {
-    local_sum += hist[b_hi - k];
+    for (int k = 0; k < BPT; ++k) local_sum += hist[b_hi - k];
+  } else {
+    local_sum = (tid < NBINS) ? hist[NBINS - 1 - tid] : 0u;
   }
   const uint32_t w_incl = wave_incl_scan_u32(local_sum, lane);
   if (lane == 31) s_wsum[wv] = w_incl;
   __syncthreads();
 
-  uint32_t wave_off = 0;
+  uint32_t wave_off = 0u;
 #pragma unroll
   for (int j = 0; j < NW; ++j) {
     if (j < wv) wave_off += s_wsum[j];
@@ -95,25 +92,77 @@ __device__ __forceinline__ void find_radix_bin(
   const uint32_t t_incl = wave_off + w_incl;
 
   if (t_excl < rem && t_incl >= rem) {
-    uint32_t acc = t_excl;
+    if constexpr (NBINS >= NT) {
+      constexpr int BPT = NBINS / NT;
+      const int b_hi = NBINS - 1 - tid * BPT;
+      uint32_t acc = t_excl;
 #pragma unroll
-    for (int k = 0; k < BPT; ++k) {
-      const uint32_t b = (uint32_t)(b_hi - k);
-      const uint32_t c = hist[b];
-      if (acc + c >= rem) {
-        *s_out_bin = b;
-        *s_out_rem = rem - acc;
-        *s_out_cnt = c;
-        break;
+      for (int k = 0; k < BPT; ++k) {
+        const uint32_t b = (uint32_t)(b_hi - k);
+        const uint32_t c = hist[b];
+        if (acc + c >= rem) {
+          *s_out_bin = b;
+          *s_out_rem = rem - acc;
+          *s_out_cnt = c;
+          break;
+        }
+        acc += c;
       }
-      acc += c;
+    } else {
+      *s_out_bin = (uint32_t)(NBINS - 1 - tid);
+      *s_out_rem = rem - t_excl;
+      *s_out_cnt = local_sum;
     }
   }
   __syncthreads();
 }
 
+// Find ascending bin df in hist[0..1022] (hist[1023] MUST be 0) containing 1-based rank `rem`.
+// Returns total_hist = sum(hist[0..1022]) uniformly to all threads.
+__device__ __forceinline__ uint32_t find_radix_bin_asc_1023(
+    const uint32_t* __restrict__ hist,
+    uint32_t rem,
+    int tid, int wv, int lane,
+    uint32_t* __restrict__ s_wsum,
+    uint32_t* __restrict__ s_out_bin,
+    uint32_t* __restrict__ s_out_rem,
+    uint32_t* __restrict__ s_out_cnt) {
+  const int b_lo = tid * 4;
+  const uint32_t c0 = hist[b_lo + 0];
+  const uint32_t c1 = hist[b_lo + 1];
+  const uint32_t c2 = hist[b_lo + 2];
+  const uint32_t c3 = hist[b_lo + 3];  // hist[1023] == 0
+  const uint32_t local_sum = c0 + c1 + c2 + c3;
+  const uint32_t w_incl = wave_incl_scan_u32(local_sum, lane);
+  if (lane == 31) s_wsum[wv] = w_incl;
+  __syncthreads();
+
+  uint32_t wave_off = 0u;
+  uint32_t total_hist = 0u;
+#pragma unroll
+  for (int j = 0; j < NW; ++j) {
+    if (j < wv) wave_off += s_wsum[j];
+    total_hist += s_wsum[j];
+  }
+  const uint32_t t_excl = wave_off + (w_incl - local_sum);
+  const uint32_t t_incl = wave_off + w_incl;
+
+  if (rem > 0u && t_excl < rem && t_incl >= rem) {
+    uint32_t acc = t_excl;
+    if (acc + c0 >= rem) { *s_out_bin = (uint32_t)(b_lo + 0); *s_out_rem = rem - acc; *s_out_cnt = c0; }
+    else if ((acc += c0) + c1 >= rem) { *s_out_bin = (uint32_t)(b_lo + 1); *s_out_rem = rem - acc; *s_out_cnt = c1; }
+    else if ((acc += c1) + c2 >= rem) { *s_out_bin = (uint32_t)(b_lo + 2); *s_out_rem = rem - acc; *s_out_cnt = c2; }
+    else { acc += c2; *s_out_bin = (uint32_t)(b_lo + 3); *s_out_rem = rem - acc; *s_out_cnt = c3; }
+  }
+  __syncthreads();
+  return total_hist;
+}
+
 }  // namespace
 
+// 2-Pass Sampled-Anchor 10-bit (>>15) nobin0 Radix + Fused Pass-2 In-LDS Resolve
+// Reduces DRAM traffic from 4 full passes -> 2 full passes and cuts LDS atomics ~95% on 64K-1M rows
+// while preserving 100% bit-exact output parity (with automatic dense-bin & unanchored exact fallbacks).
 extern "C" __global__ __launch_bounds__(256)
 void qsa_topk_canon_expand_fused(
     const float* __restrict__ logits,
@@ -136,19 +185,23 @@ void qsa_topk_canon_expand_fused(
   const int row = (int)blockIdx.x;
   if (row >= rows) return;
 
+  // Total LDS ~ 15.5 KiB (<= 21 KiB -> 3 WGs/CU on gfx1151!)
   __shared__ union {
-    uint32_t hist[2048];
+    uint32_t hist[2048];           // 8 KiB
     struct {
-      int32_t gt[MAX_K];
-      int32_t eq[MAX_K];
-    } sel;
+      int32_t  gt[MAX_K];          // 2 KiB
+      int32_t  eq[MAX_K];          // 2 KiB
+      int32_t  cand_idx[MAX_CAND]; // 4 KiB
+      uint32_t cand_ord[MAX_CAND]; // 4 KiB
+    } sel;                         // 12 KiB
   } smem;
-  __shared__ int32_t s_blk[MAX_K];
+  __shared__ int32_t  s_blk[MAX_K];      // 2 KiB
+  __shared__ uint32_t s_sub_hist[256];   // 1 KiB (in-LDS 8+7 bit exact sub-radix)
   __shared__ uint32_t s_wsum[NW];
   __shared__ uint32_t s_wmin[NW];
   __shared__ uint32_t s_wmax[NW];
-  __shared__ int32_t s_wgt[NW];
-  __shared__ int32_t s_weq[NW];
+  __shared__ int32_t  s_wgt[NW];
+  __shared__ int32_t  s_weq[NW];
   __shared__ uint32_t s_bin;
   __shared__ uint32_t s_rem;
   __shared__ uint32_t s_cnt;
@@ -156,6 +209,7 @@ void qsa_topk_canon_expand_fused(
   const int tid = (int)threadIdx.x;
   const int wv = tid >> 5;
   const int lane = tid & 31;
+  const uint32_t lane_mask = (1u << lane) - 1u;
 
   const int v_raw = visible_blocks[(int64_t)row * vs];
   const int v = (v_raw <= 0) ? 0 : (v_raw < W ? v_raw : W);
@@ -173,133 +227,45 @@ void qsa_topk_canon_expand_fused(
     const int v4 = contig4 ? (v & ~3) : 0;
 
     // ------------------------------------------------------------------
-    // PASS 1: 11-bit top histogram (bits 31..21, 2048 bins)
-    // Skip LDS atomics for +0.0f (ord==0x80000000) & -inf (ord==0x007fffff)!
+    // STEP 0: O(1) Strided 1,024-Sample Max Anchor (ZERO integer div!)
     // ------------------------------------------------------------------
+    uint32_t est_max = 0u;
 #pragma unroll
-    for (int i = 0; i < 8; ++i) smem.hist[tid + i * NT] = 0u;
-    __syncthreads();
-
-    uint32_t zero_cnt = 0u;
-    uint32_t ninf_cnt = 0u;
-    auto push_p1 = [&](float val) {
-      const uint32_t o = f32_to_ord(val);
-      if (o == 0x80000000u) {
-        ++zero_cnt;
-      } else if (o == 0x007FFFFFu) {
-        ++ninf_cnt;
-      } else {
-        atomicAdd(&smem.hist[o >> 21], 1u);
-      }
-    };
-
-    if (contig4) {
-      const float4* l4 = reinterpret_cast<const float4*>(lrow);
-      const int n4 = v4 >> 2;
-      for (int i = tid; i < n4; i += NT) {
-        const float4 f = l4[i];
-        push_p1(f.x); push_p1(f.y); push_p1(f.z); push_p1(f.w);
-      }
-      for (int c = v4 + tid; c < v; c += NT) push_p1(lrow[c]);
-    } else {
-      for (int c = tid; c < v; c += NT) push_p1(lrow[(int64_t)c * ls1]);
+    for (int s = 0; s < 4; ++s) {
+      const int c = (int)(((uint64_t)(tid * 4 + s) * (uint64_t)v) >> 10);
+      const uint32_t o = f32_to_ord(lrow[(int64_t)c * ls1]);
+      if (o > est_max) est_max = o;
     }
-
-    const uint32_t wz = wave_sum_u32(zero_cnt);
-    const uint32_t wn = wave_sum_u32(ninf_cnt);
-    if (lane == 0) {
-      if (wz) atomicAdd(&smem.hist[0x80000000u >> 21], wz);  // bin 1024
-      if (wn) atomicAdd(&smem.hist[0x007FFFFFu >> 21], wn);  // bin 3
-    }
+    const uint32_t w_est = wave_max_u32(est_max);
+    if (lane == 0) s_wmax[wv] = w_est;
     __syncthreads();
-
-    find_radix_bin<2048>(smem.hist, (uint32_t)nsel, tid, wv, lane, s_wsum, &s_bin, &s_rem, &s_cnt);
-    const uint32_t b0 = s_bin;
-    const uint32_t rem1 = s_rem;
-    const uint32_t cnt1 = s_cnt;
-
-    uint32_t kth_ord = 0u;
-
-    // ------------------------------------------------------------------
-    // PASS 2: 11-bit mid histogram (bits 20..10, 2048 bins) + min/max check
-    // ------------------------------------------------------------------
-#pragma unroll
-    for (int i = 0; i < 8; ++i) smem.hist[tid + i * NT] = 0u;
-    __syncthreads();
-
-    uint32_t p2_min = 0xFFFFFFFFu;
-    uint32_t p2_max = 0u;
-    uint32_t p2_zero = 0u;
-    auto push_p2 = [&](float val) {
-      const uint32_t o = f32_to_ord(val);
-      if ((o >> 21) == b0) {
-        if (o < p2_min) p2_min = o;
-        if (o > p2_max) p2_max = o;
-        if (o == 0x80000000u) {
-          ++p2_zero;
-        } else {
-          atomicAdd(&smem.hist[(o >> 10) & 2047u], 1u);
-        }
-      }
-    };
-
-    if (contig4) {
-      const float4* l4 = reinterpret_cast<const float4*>(lrow);
-      const int n4 = v4 >> 2;
-      for (int i = tid; i < n4; i += NT) {
-        const float4 f = l4[i];
-        push_p2(f.x); push_p2(f.y); push_p2(f.z); push_p2(f.w);
-      }
-      for (int c = v4 + tid; c < v; c += NT) push_p2(lrow[c]);
-    } else {
-      for (int c = tid; c < v; c += NT) push_p2(lrow[(int64_t)c * ls1]);
-    }
-
-    const uint32_t wz2 = wave_sum_u32(p2_zero);
-    const uint32_t wmn2 = wave_min_u32(p2_min);
-    const uint32_t wmx2 = wave_max_u32(p2_max);
-    if (lane == 0) {
-      if (wz2) atomicAdd(&smem.hist[0u], wz2);
-      s_wmin[wv] = wmn2;
-      s_wmax[wv] = wmx2;
-    }
-    __syncthreads();
-
-    uint32_t g_min = 0xFFFFFFFFu, g_max = 0u;
+    uint32_t g_est_max = 0u;
 #pragma unroll
     for (int j = 0; j < NW; ++j) {
-      if (s_wmin[j] < g_min) g_min = s_wmin[j];
-      if (s_wmax[j] > g_max) g_max = s_wmax[j];
+      if (s_wmax[j] > g_est_max) g_est_max = s_wmax[j];
     }
+    uint32_t top_bin = (g_est_max >> 15) + 64u;
+    if (top_bin > 0x1FFFFu) top_bin = 0x1FFFFu;
 
-    if (g_min == g_max || cnt1 == 1u) {
-      kth_ord = g_min;
-    } else if (rem1 == cnt1) {
-      kth_ord = g_min;
-    } else if (rem1 == 1u) {
-      kth_ord = g_max;
-    } else {
-      find_radix_bin<2048>(smem.hist, rem1, tid, wv, lane, s_wsum, &s_bin, &s_rem, &s_cnt);
-      const uint32_t b1 = s_bin;
-      const uint32_t rem2 = s_rem;
-      const uint32_t cnt2 = s_cnt;
-      const uint32_t pref22 = (b0 << 11) | b1;
-
-      // ------------------------------------------------------------------
-      // PASS 3: 10-bit low histogram (bits 9..0, 1024 bins) -> 32-bit EXACT!
-      // ------------------------------------------------------------------
+    // Helper: run max-anchored 10-bit (>>15) nobin0 histogram pass into smem.hist[0..1022]
+    uint32_t true_max = 0u;
+    uint32_t total_gt_top = 0u;
+    auto run_nobin0_hist = [&](uint32_t tb) {
 #pragma unroll
       for (int i = 0; i < 4; ++i) smem.hist[tid + i * NT] = 0u;
       __syncthreads();
 
-      uint32_t p3_min = 0xFFFFFFFFu;
-      uint32_t p3_max = 0u;
-      auto push_p3 = [&](float val) {
+      uint32_t lmax = 0u;
+      uint32_t lgt = 0u;
+      auto push = [&](float val) {
         const uint32_t o = f32_to_ord(val);
-        if ((o >> 10) == pref22) {
-          if (o < p3_min) p3_min = o;
-          if (o > p3_max) p3_max = o;
-          atomicAdd(&smem.hist[o & 1023u], 1u);
+        if (o > lmax) lmax = o;
+        const uint32_t b = o >> 15;
+        if (b > tb) {
+          ++lgt;
+        } else {
+          const uint32_t df = tb - b;
+          if (df < 1023u) atomicAdd(&smem.hist[df], 1u);
         }
       };
 
@@ -308,116 +274,489 @@ void qsa_topk_canon_expand_fused(
         const int n4 = v4 >> 2;
         for (int i = tid; i < n4; i += NT) {
           const float4 f = l4[i];
-          push_p3(f.x); push_p3(f.y); push_p3(f.z); push_p3(f.w);
+          push(f.x); push(f.y); push(f.z); push(f.w);
         }
-        for (int c = v4 + tid; c < v; c += NT) push_p3(lrow[c]);
+        for (int c = v4 + tid; c < v; c += NT) push(lrow[c]);
       } else {
-        for (int c = tid; c < v; c += NT) push_p3(lrow[(int64_t)c * ls1]);
+        for (int c = tid; c < v; c += NT) push(lrow[(int64_t)c * ls1]);
       }
 
-      const uint32_t wmn3 = wave_min_u32(p3_min);
-      const uint32_t wmx3 = wave_max_u32(p3_max);
+      const uint32_t wmx = wave_max_u32(lmax);
+      const uint32_t wgt = wave_sum_u32(lgt);
       if (lane == 0) {
-        s_wmin[wv] = wmn3;
-        s_wmax[wv] = wmx3;
+        s_wmax[wv] = wmx;
+        s_wsum[wv] = wgt;
       }
       __syncthreads();
 
-      uint32_t g_min3 = 0xFFFFFFFFu, g_max3 = 0u;
+      true_max = 0u;
+      total_gt_top = 0u;
 #pragma unroll
       for (int j = 0; j < NW; ++j) {
-        if (s_wmin[j] < g_min3) g_min3 = s_wmin[j];
-        if (s_wmax[j] > g_max3) g_max3 = s_wmax[j];
-      }
-
-      if (g_min3 == g_max3 || cnt2 == 1u || rem2 == cnt2) {
-        kth_ord = g_min3;
-      } else if (rem2 == 1u) {
-        kth_ord = g_max3;
-      } else {
-        find_radix_bin<1024>(smem.hist, rem2, tid, wv, lane, s_wsum, &s_bin, &s_rem, &s_cnt);
-        kth_ord = (pref22 << 10) | s_bin;
-      }
-    }
-
-    const float kth = ord_to_f32(kth_ord);
-    __syncthreads();
-
-    // ------------------------------------------------------------------
-    // STEP 3: Single-pass coalesced scan of logits[row, 0..v-1] with Wave32 ballot compaction!
-    // Matches qsa_canon_expand_fused_v27.hip bit-for-bit.
-    // ------------------------------------------------------------------
-    for (int ki = tid; ki < K; ki += NT) s_blk[ki] = -1;
-
-    int n_gt = 0;
-    int n_eq = 0;
-    const float neg_inf = -__builtin_inff();
-    const uint32_t lane_mask = (1u << lane) - 1u;
-
-    for (int c0 = 0; c0 < v; c0 += NT) {
-      const int c = c0 + tid;
-      const bool valid = (c < v);
-      const float sc = valid ? lrow[(int64_t)c * ls1] : neg_inf;
-      const bool is_gt = valid && (sc > kth);
-      const bool is_eq = valid && (sc == kth);
-
-      const uint32_t bm_gt = __builtin_amdgcn_ballot_w32(is_gt);
-      const uint32_t bm_eq = __builtin_amdgcn_ballot_w32(is_eq);
-      if (lane == 0) {
-        s_wgt[wv] = __popc(bm_gt);
-        s_weq[wv] = __popc(bm_eq);
+        if (s_wmax[j] > true_max) true_max = s_wmax[j];
+        total_gt_top += s_wsum[j];
       }
       __syncthreads();
+    };
 
-      int pre_gt = 0, tot_gt = 0;
-      int pre_eq = 0, tot_eq = 0;
+    // ------------------------------------------------------------------
+    // PASS 1 (1st DRAM read): Sampled-Anchor 10-bit nobin0 Histogram
+    // ------------------------------------------------------------------
+    run_nobin0_hist(top_bin);
+    if (total_gt_top >= (uint32_t)nsel) {
+      top_bin = true_max >> 15;
+      run_nobin0_hist(top_bin);
+    }
+
+    const uint32_t want_rem = (total_gt_top < (uint32_t)nsel) ? ((uint32_t)nsel - total_gt_top) : 0u;
+    const uint32_t total_hist = find_radix_bin_asc_1023(
+        smem.hist, want_rem, tid, wv, lane, s_wsum, &s_bin, &s_rem, &s_cnt);
+    const bool hit = (total_gt_top < (uint32_t)nsel) && (total_gt_top + total_hist >= (uint32_t)nsel);
+
+    bool done_sel = false;
+    uint32_t kth_ord = 0u;
+
+    if (hit) {
+      const uint32_t b_cut = s_bin;
+      const uint32_t rem_in_bin = s_rem;
+      const uint32_t bin_cnt = s_cnt;
+      const uint32_t target_bin = top_bin - b_cut;
+
+      if (bin_cnt <= (uint32_t)MAX_CAND) {
+        // ------------------------------------------------------------------
+        // PATH A (99.9%+ of rows — ONLY 2 FULL DRAM PASSES TOTAL!!):
+        // Fused Pass-2 ballot collects (ob > target_bin) -> smem.sel.gt AND
+        // (ob == target_bin) -> smem.sel.cand_{idx,ord}, then resolves exact
+        // kth_ord + merges purely in LDS with ZERO additional DRAM reads!
+        // ------------------------------------------------------------------
+        for (int ki = tid; ki < K; ki += NT) s_blk[ki] = -1;
+        __syncthreads();
+
+        int n_gt_bin = 0;
+        int n_cand = 0;
+        for (int c0 = 0; c0 < v; c0 += NT) {
+          const int c = c0 + tid;
+          const bool valid = (c < v);
+          const uint32_t o = valid ? f32_to_ord(lrow[(int64_t)c * ls1]) : 0u;
+          const uint32_t ob = o >> 15;
+          const bool is_gt_b = valid && (ob > target_bin);
+          const bool is_eq_b = valid && (ob == target_bin);
+
+          const uint32_t bm_gt = __builtin_amdgcn_ballot_w32(is_gt_b);
+          const uint32_t bm_eq = __builtin_amdgcn_ballot_w32(is_eq_b);
+          if (lane == 0) {
+            s_wgt[wv] = __popc(bm_gt);
+            s_weq[wv] = __popc(bm_eq);
+          }
+          __syncthreads();
+
+          int pre_gt = 0, tot_gt = 0, pre_eq = 0, tot_eq = 0;
 #pragma unroll
-      for (int j = 0; j < NW; ++j) {
-        if (j < wv) { pre_gt += s_wgt[j]; pre_eq += s_weq[j]; }
-        tot_gt += s_wgt[j];
-        tot_eq += s_weq[j];
-      }
+          for (int j = 0; j < NW; ++j) {
+            if (j < wv) { pre_gt += s_wgt[j]; pre_eq += s_weq[j]; }
+            tot_gt += s_wgt[j];
+            tot_eq += s_weq[j];
+          }
+          if (is_gt_b) {
+            const int pos = n_gt_bin + pre_gt + __popc(bm_gt & lane_mask);
+            if (pos < MAX_K) smem.sel.gt[pos] = c;
+          }
+          if (is_eq_b) {
+            const int pos = n_cand + pre_eq + __popc(bm_eq & lane_mask);
+            if (pos < MAX_CAND) {
+              smem.sel.cand_idx[pos] = c;
+              smem.sel.cand_ord[pos] = o;
+            }
+          }
+          n_gt_bin += tot_gt;
+          n_cand += tot_eq;
+          __syncthreads();
+        }
 
-      if (is_gt) {
-        const int pos = n_gt + pre_gt + __popc(bm_gt & lane_mask);
-        if (pos < MAX_K) smem.sel.gt[pos] = c;
-      }
-      if (is_eq) {
-        const int pos = n_eq + pre_eq + __popc(bm_eq & lane_mask);
-        if (pos < MAX_K) smem.sel.eq[pos] = c;
-      }
-      n_gt += tot_gt;
-      n_eq += tot_eq;
-      __syncthreads();
-    }
+        // In-LDS exact 8+7-bit resolution of kth_ord on cand_ord[0..n_cand-1]
+        s_sub_hist[tid] = 0u;
+        __syncthreads();
+        uint32_t c_min = 0xFFFFFFFFu, c_max = 0u;
+        for (int i = tid; i < n_cand; i += NT) {
+          const uint32_t o = smem.sel.cand_ord[i];
+          if (o < c_min) c_min = o;
+          if (o > c_max) c_max = o;
+          atomicAdd(&s_sub_hist[(o >> 7) & 255u], 1u);
+        }
+        const uint32_t wmn = wave_min_u32(c_min);
+        const uint32_t wmx = wave_max_u32(c_max);
+        if (lane == 0) { s_wmin[wv] = wmn; s_wmax[wv] = wmx; }
+        __syncthreads();
+        uint32_t g_mn = 0xFFFFFFFFu, g_mx = 0u;
+#pragma unroll
+        for (int j = 0; j < NW; ++j) {
+          if (s_wmin[j] < g_mn) g_mn = s_wmin[j];
+          if (s_wmax[j] > g_mx) g_mx = s_wmax[j];
+        }
+        if (g_mn == g_mx || n_cand <= 1 || rem_in_bin == (uint32_t)n_cand) {
+          kth_ord = g_mn;
+        } else if (rem_in_bin == 1u) {
+          kth_ord = g_mx;
+        } else {
+          find_radix_bin_desc<256>(s_sub_hist, rem_in_bin, tid, wv, lane, s_wsum, &s_bin, &s_rem, &s_cnt);
+          const uint32_t sb8 = s_bin;
+          const uint32_t rem8 = s_rem;
+          if (tid < 128) s_sub_hist[tid] = 0u;
+          __syncthreads();
+          for (int i = tid; i < n_cand; i += NT) {
+            const uint32_t o = smem.sel.cand_ord[i];
+            if (((o >> 7) & 255u) == sb8) atomicAdd(&s_sub_hist[o & 127u], 1u);
+          }
+          __syncthreads();
+          find_radix_bin_desc<128>(s_sub_hist, rem8, tid, wv, lane, s_wsum, &s_bin, &s_rem, &s_cnt);
+          kth_ord = (target_bin << 15) | (sb8 << 7) | s_bin;
+        }
 
-    // Merge strictly sorted disjoint arrays gt[0..ng-1] & eq[0..ne-1] into s_blk[0..K-1]
-    const int ng = (n_gt < K) ? n_gt : K;
-    const int need = (nsel > ng) ? (nsel - ng) : 0;
-    const int ne_cap = K - ng;
-    const int ne_avail = (n_eq < ne_cap) ? n_eq : ne_cap;
-    const int ne = (need < ne_avail) ? need : ne_avail;
+        // Count strictly greater elements inside cand_ord -> exact ties_need
+        uint32_t l_sgt = 0u;
+        for (int i = tid; i < n_cand; i += NT) {
+          if (smem.sel.cand_ord[i] > kth_ord) ++l_sgt;
+        }
+        const uint32_t wsgt = wave_sum_u32(l_sgt);
+        if (lane == 0) s_wsum[wv] = wsgt;
+        __syncthreads();
+        int n_sub_gt = 0;
+#pragma unroll
+        for (int j = 0; j < NW; ++j) n_sub_gt += (int)s_wsum[j];
+        const int ties_need = nsel - n_gt_bin - n_sub_gt;
 
-    if (ne == 0) {
-      for (int idx = tid; idx < ng; idx += NT) s_blk[idx] = smem.sel.gt[idx];
+        // Compact selected candidates from cand_idx -> smem.sel.eq (preserving ascending order!)
+        int eq_seen = 0;
+        int n_from_cand = 0;
+        for (int i0 = 0; i0 < n_cand; i0 += NT) {
+          const int i = i0 + tid;
+          const bool vld = (i < n_cand);
+          const uint32_t o = vld ? smem.sel.cand_ord[i] : 0u;
+          const bool is_sgt = vld && (o > kth_ord);
+          const bool is_seq = vld && (o == kth_ord);
+
+          const uint32_t bm_eq = __builtin_amdgcn_ballot_w32(is_seq);
+          if (lane == 0) s_weq[wv] = __popc(bm_eq);
+          __syncthreads();
+          int pre_eq = 0, tot_eq = 0;
+#pragma unroll
+          for (int j = 0; j < NW; ++j) {
+            if (j < wv) pre_eq += s_weq[j];
+            tot_eq += s_weq[j];
+          }
+          const int eq_rk = eq_seen + pre_eq + __popc(bm_eq & lane_mask);
+          const bool take = is_sgt || (is_seq && (eq_rk < ties_need));
+
+          const uint32_t bm_tk = __builtin_amdgcn_ballot_w32(take);
+          if (lane == 0) s_wgt[wv] = __popc(bm_tk);
+          __syncthreads();
+          int pre_tk = 0, tot_tk = 0;
+#pragma unroll
+          for (int j = 0; j < NW; ++j) {
+            if (j < wv) pre_tk += s_wgt[j];
+            tot_tk += s_wgt[j];
+          }
+          if (take) {
+            const int pos = n_from_cand + pre_tk + __popc(bm_tk & lane_mask);
+            if (pos < MAX_K) smem.sel.eq[pos] = smem.sel.cand_idx[i];
+          }
+          eq_seen += tot_eq;
+          n_from_cand += tot_tk;
+          __syncthreads();
+        }
+
+        // Merge strictly ascending disjoint smem.sel.gt[0..n_gt_bin-1] & smem.sel.eq[0..n_from_cand-1] -> s_blk
+        const int ng = (n_gt_bin < K) ? n_gt_bin : K;
+        const int ne = (n_from_cand < (K - ng)) ? n_from_cand : (K - ng);
+        if (ne == 0) {
+          for (int idx = tid; idx < ng; idx += NT) s_blk[idx] = smem.sel.gt[idx];
+        } else {
+          for (int idx = tid; idx < ng; idx += NT) {
+            const int val = smem.sel.gt[idx];
+            const int rk = idx + lower_bound_lds(smem.sel.eq, ne, val);
+            if (rk < K) s_blk[rk] = val;
+          }
+          for (int idx = tid; idx < ne; idx += NT) {
+            const int val = smem.sel.eq[idx];
+            const int rk = idx + lower_bound_lds(smem.sel.gt, ng, val);
+            if (rk < K) s_blk[rk] = val;
+          }
+        }
+        __syncthreads();
+        done_sel = true;
+      } else {
+        // ------------------------------------------------------------------
+        // PATH B: Dense single bin (bin_cnt > 1024, e.g. heavy zero-tie):
+        // Exact 8+7-bit radix restricted to (o >> 15) == target_bin
+        // ------------------------------------------------------------------
+        s_sub_hist[tid] = 0u;
+        __syncthreads();
+        uint32_t b_min = 0xFFFFFFFFu, b_max = 0u;
+        auto push_b8 = [&](float val) {
+          const uint32_t o = f32_to_ord(val);
+          if ((o >> 15) == target_bin) {
+            if (o < b_min) b_min = o;
+            if (o > b_max) b_max = o;
+            atomicAdd(&s_sub_hist[(o >> 7) & 255u], 1u);
+          }
+        };
+        if (contig4) {
+          const float4* l4 = reinterpret_cast<const float4*>(lrow);
+          const int n4 = v4 >> 2;
+          for (int i = tid; i < n4; i += NT) {
+            const float4 f = l4[i];
+            push_b8(f.x); push_b8(f.y); push_b8(f.z); push_b8(f.w);
+          }
+          for (int c = v4 + tid; c < v; c += NT) push_b8(lrow[c]);
+        } else {
+          for (int c = tid; c < v; c += NT) push_b8(lrow[(int64_t)c * ls1]);
+        }
+        const uint32_t wmn = wave_min_u32(b_min);
+        const uint32_t wmx = wave_max_u32(b_max);
+        if (lane == 0) { s_wmin[wv] = wmn; s_wmax[wv] = wmx; }
+        __syncthreads();
+        uint32_t g_mn = 0xFFFFFFFFu, g_mx = 0u;
+#pragma unroll
+        for (int j = 0; j < NW; ++j) {
+          if (s_wmin[j] < g_mn) g_mn = s_wmin[j];
+          if (s_wmax[j] > g_mx) g_mx = s_wmax[j];
+        }
+        if (g_mn == g_mx || rem_in_bin == bin_cnt) {
+          kth_ord = g_mn;
+        } else if (rem_in_bin == 1u) {
+          kth_ord = g_mx;
+        } else {
+          find_radix_bin_desc<256>(s_sub_hist, rem_in_bin, tid, wv, lane, s_wsum, &s_bin, &s_rem, &s_cnt);
+          const uint32_t sb8 = s_bin;
+          const uint32_t rem8 = s_rem;
+          const uint32_t pfx25 = (target_bin << 8) | sb8;
+          if (tid < 128) s_sub_hist[tid] = 0u;
+          __syncthreads();
+          uint32_t b7_min = 0xFFFFFFFFu, b7_max = 0u;
+          auto push_b7 = [&](float val) {
+            const uint32_t o = f32_to_ord(val);
+            if ((o >> 7) == pfx25) {
+              if (o < b7_min) b7_min = o;
+              if (o > b7_max) b7_max = o;
+              atomicAdd(&s_sub_hist[o & 127u], 1u);
+            }
+          };
+          if (contig4) {
+            const float4* l4 = reinterpret_cast<const float4*>(lrow);
+            const int n4 = v4 >> 2;
+            for (int i = tid; i < n4; i += NT) {
+              const float4 f = l4[i];
+              push_b7(f.x); push_b7(f.y); push_b7(f.z); push_b7(f.w);
+            }
+            for (int c = v4 + tid; c < v; c += NT) push_b7(lrow[c]);
+          } else {
+            for (int c = tid; c < v; c += NT) push_b7(lrow[(int64_t)c * ls1]);
+          }
+          const uint32_t wmn7 = wave_min_u32(b7_min);
+          const uint32_t wmx7 = wave_max_u32(b7_max);
+          if (lane == 0) { s_wmin[wv] = wmn7; s_wmax[wv] = wmx7; }
+          __syncthreads();
+          uint32_t g_mn7 = 0xFFFFFFFFu, g_mx7 = 0u;
+#pragma unroll
+          for (int j = 0; j < NW; ++j) {
+            if (s_wmin[j] < g_mn7) g_mn7 = s_wmin[j];
+            if (s_wmax[j] > g_mx7) g_mx7 = s_wmax[j];
+          }
+          if (g_mn7 == g_mx7) {
+            kth_ord = g_mn7;
+          } else {
+            find_radix_bin_desc<128>(s_sub_hist, rem8, tid, wv, lane, s_wsum, &s_bin, &s_rem, &s_cnt);
+            kth_ord = (pfx25 << 7) | s_bin;
+          }
+        }
+      }
     } else {
-      for (int idx = tid; idx < ng; idx += NT) {
-        const int val = smem.sel.gt[idx];
-        const int rk = idx + lower_bound_lds(smem.sel.eq, ne, val);
-        if (rk < K) s_blk[rk] = val;
+      // ------------------------------------------------------------------
+      // PATH C (Rare extreme-spike fallback): Exact 3-pass unanchored 11+11+10 radix
+      // ------------------------------------------------------------------
+#pragma unroll
+      for (int i = 0; i < 8; ++i) smem.hist[tid + i * NT] = 0u;
+      __syncthreads();
+      uint32_t zero_cnt = 0u, ninf_cnt = 0u;
+      auto push_p1 = [&](float val) {
+        const uint32_t o = f32_to_ord(val);
+        if (o == 0x80000000u) ++zero_cnt;
+        else if (o == 0x007FFFFFu) ++ninf_cnt;
+        else atomicAdd(&smem.hist[o >> 21], 1u);
+      };
+      if (contig4) {
+        const float4* l4 = reinterpret_cast<const float4*>(lrow);
+        const int n4 = v4 >> 2;
+        for (int i = tid; i < n4; i += NT) {
+          const float4 f = l4[i];
+          push_p1(f.x); push_p1(f.y); push_p1(f.z); push_p1(f.w);
+        }
+        for (int c = v4 + tid; c < v; c += NT) push_p1(lrow[c]);
+      } else {
+        for (int c = tid; c < v; c += NT) push_p1(lrow[(int64_t)c * ls1]);
       }
-      for (int idx = tid; idx < ne; idx += NT) {
-        const int val = smem.sel.eq[idx];
-        const int rk = idx + lower_bound_lds(smem.sel.gt, ng, val);
-        if (rk < K) s_blk[rk] = val;
+      const uint32_t wz = wave_sum_u32(zero_cnt), wn = wave_sum_u32(ninf_cnt);
+      if (lane == 0) {
+        if (wz) atomicAdd(&smem.hist[0x80000000u >> 21], wz);
+        if (wn) atomicAdd(&smem.hist[0x007FFFFFu >> 21], wn);
+      }
+      __syncthreads();
+      find_radix_bin_desc<2048>(smem.hist, (uint32_t)nsel, tid, wv, lane, s_wsum, &s_bin, &s_rem, &s_cnt);
+      const uint32_t b0 = s_bin, rem1 = s_rem, cnt1 = s_cnt;
+
+#pragma unroll
+      for (int i = 0; i < 8; ++i) smem.hist[tid + i * NT] = 0u;
+      __syncthreads();
+      uint32_t p2_min = 0xFFFFFFFFu, p2_max = 0u, p2_zero = 0u;
+      auto push_p2 = [&](float val) {
+        const uint32_t o = f32_to_ord(val);
+        if ((o >> 21) == b0) {
+          if (o < p2_min) p2_min = o;
+          if (o > p2_max) p2_max = o;
+          if (o == 0x80000000u) ++p2_zero;
+          else atomicAdd(&smem.hist[(o >> 10) & 2047u], 1u);
+        }
+      };
+      if (contig4) {
+        const float4* l4 = reinterpret_cast<const float4*>(lrow);
+        const int n4 = v4 >> 2;
+        for (int i = tid; i < n4; i += NT) {
+          const float4 f = l4[i];
+          push_p2(f.x); push_p2(f.y); push_p2(f.z); push_p2(f.w);
+        }
+        for (int c = v4 + tid; c < v; c += NT) push_p2(lrow[c]);
+      } else {
+        for (int c = tid; c < v; c += NT) push_p2(lrow[(int64_t)c * ls1]);
+      }
+      const uint32_t wz2 = wave_sum_u32(p2_zero), wmn2 = wave_min_u32(p2_min), wmx2 = wave_max_u32(p2_max);
+      if (lane == 0) {
+        if (wz2) atomicAdd(&smem.hist[0u], wz2);
+        s_wmin[wv] = wmn2; s_wmax[wv] = wmx2;
+      }
+      __syncthreads();
+      uint32_t g_min = 0xFFFFFFFFu, g_max = 0u;
+#pragma unroll
+      for (int j = 0; j < NW; ++j) {
+        if (s_wmin[j] < g_min) g_min = s_wmin[j];
+        if (s_wmax[j] > g_max) g_max = s_wmax[j];
+      }
+      if (g_min == g_max || cnt1 == 1u || rem1 == cnt1) {
+        kth_ord = g_min;
+      } else if (rem1 == 1u) {
+        kth_ord = g_max;
+      } else {
+        find_radix_bin_desc<2048>(smem.hist, rem1, tid, wv, lane, s_wsum, &s_bin, &s_rem, &s_cnt);
+        const uint32_t b1 = s_bin, rem2 = s_rem, cnt2 = s_cnt;
+        const uint32_t pref22 = (b0 << 11) | b1;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) smem.hist[tid + i * NT] = 0u;
+        __syncthreads();
+        uint32_t p3_min = 0xFFFFFFFFu, p3_max = 0u;
+        auto push_p3 = [&](float val) {
+          const uint32_t o = f32_to_ord(val);
+          if ((o >> 10) == pref22) {
+            if (o < p3_min) p3_min = o;
+            if (o > p3_max) p3_max = o;
+            atomicAdd(&smem.hist[o & 1023u], 1u);
+          }
+        };
+        if (contig4) {
+          const float4* l4 = reinterpret_cast<const float4*>(lrow);
+          const int n4 = v4 >> 2;
+          for (int i = tid; i < n4; i += NT) {
+            const float4 f = l4[i];
+            push_p3(f.x); push_p3(f.y); push_p3(f.z); push_p3(f.w);
+          }
+          for (int c = v4 + tid; c < v; c += NT) push_p3(lrow[c]);
+        } else {
+          for (int c = tid; c < v; c += NT) push_p3(lrow[(int64_t)c * ls1]);
+        }
+        const uint32_t wmn3 = wave_min_u32(p3_min), wmx3 = wave_max_u32(p3_max);
+        if (lane == 0) { s_wmin[wv] = wmn3; s_wmax[wv] = wmx3; }
+        __syncthreads();
+        uint32_t g_min3 = 0xFFFFFFFFu, g_max3 = 0u;
+#pragma unroll
+        for (int j = 0; j < NW; ++j) {
+          if (s_wmin[j] < g_min3) g_min3 = s_wmin[j];
+          if (s_wmax[j] > g_max3) g_max3 = s_wmax[j];
+        }
+        if (g_min3 == g_max3 || cnt2 == 1u || rem2 == cnt2) kth_ord = g_min3;
+        else if (rem2 == 1u) kth_ord = g_max3;
+        else {
+          find_radix_bin_desc<1024>(smem.hist, rem2, tid, wv, lane, s_wsum, &s_bin, &s_rem, &s_cnt);
+          kth_ord = (pref22 << 10) | s_bin;
+        }
       }
     }
-    __syncthreads();
+
+    if (!done_sel) {
+      // Fallback Step 3 (Path B & Path C only): Single-pass Wave32 ballot compaction on exact kth_ord
+      __syncthreads();
+      for (int ki = tid; ki < K; ki += NT) s_blk[ki] = -1;
+
+      int n_gt = 0;
+      int n_eq = 0;
+      for (int c0 = 0; c0 < v; c0 += NT) {
+        const int c = c0 + tid;
+        const bool valid = (c < v);
+        const uint32_t o = valid ? f32_to_ord(lrow[(int64_t)c * ls1]) : 0u;
+        const bool is_gt = valid && (o > kth_ord);
+        const bool is_eq = valid && (o == kth_ord);
+
+        const uint32_t bm_gt = __builtin_amdgcn_ballot_w32(is_gt);
+        const uint32_t bm_eq = __builtin_amdgcn_ballot_w32(is_eq);
+        if (lane == 0) {
+          s_wgt[wv] = __popc(bm_gt);
+          s_weq[wv] = __popc(bm_eq);
+        }
+        __syncthreads();
+
+        int pre_gt = 0, tot_gt = 0, pre_eq = 0, tot_eq = 0;
+#pragma unroll
+        for (int j = 0; j < NW; ++j) {
+          if (j < wv) { pre_gt += s_wgt[j]; pre_eq += s_weq[j]; }
+          tot_gt += s_wgt[j];
+          tot_eq += s_weq[j];
+        }
+        if (is_gt) {
+          const int pos = n_gt + pre_gt + __popc(bm_gt & lane_mask);
+          if (pos < MAX_K) smem.sel.gt[pos] = c;
+        }
+        if (is_eq) {
+          const int pos = n_eq + pre_eq + __popc(bm_eq & lane_mask);
+          if (pos < MAX_K) smem.sel.eq[pos] = c;
+        }
+        n_gt += tot_gt;
+        n_eq += tot_eq;
+        __syncthreads();
+      }
+
+      const int ng = (n_gt < K) ? n_gt : K;
+      const int need = (nsel > ng) ? (nsel - ng) : 0;
+      const int ne_cap = K - ng;
+      const int ne_avail = (n_eq < ne_cap) ? n_eq : ne_cap;
+      const int ne = (need < ne_avail) ? need : ne_avail;
+
+      if (ne == 0) {
+        for (int idx = tid; idx < ng; idx += NT) s_blk[idx] = smem.sel.gt[idx];
+      } else {
+        for (int idx = tid; idx < ng; idx += NT) {
+          const int val = smem.sel.gt[idx];
+          const int rk = idx + lower_bound_lds(smem.sel.eq, ne, val);
+          if (rk < K) s_blk[rk] = val;
+        }
+        for (int idx = tid; idx < ne; idx += NT) {
+          const int val = smem.sel.eq[idx];
+          const int rk = idx + lower_bound_lds(smem.sel.gt, ng, val);
+          if (rk < K) s_blk[rk] = val;
+        }
+      }
+      __syncthreads();
+    }
   }
 
   // ------------------------------------------------------------------
   // STEP 4: Fused expansion into out[row, 0..output_width-1] (0 integer div!)
-  // Qwen3.8 uses power-of-2 compress_ratio=4 -> exact bitshift!
   // ------------------------------------------------------------------
   const int cr_shift = __ffs(compress_ratio) - 1;
   const int cr_mask = compress_ratio - 1;

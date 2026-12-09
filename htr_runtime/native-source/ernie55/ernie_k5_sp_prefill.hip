@@ -147,8 +147,11 @@ void k_dense_prefill_wmma_k5sp(
   const int l16 = lane & 15;
   const int hb = lane >> 4;
 
-  const int b = blockIdx.x;                // 128-row output block
-  const int m0 = blockIdx.y * (NB * 16);   // BM = NB*16 token M block
+  // Optional zero-div 3D serpentine 4-col MALL raster swizzle (gridDim.z == 1 -> unswizzled!)
+  const int b = (int)(blockIdx.z * gridDim.x + blockIdx.x);
+  if (b >= (mt >> 3)) return;
+  const int mb = (blockIdx.z & 1) ? ((int)gridDim.y - 1 - (int)blockIdx.y) : (int)blockIdx.y;
+  const int m0 = mb * (NB * 16);   // BM = NB*16 token M block
   const int i = b * 8 + w;                 // 16-row strip owned by wave w
   const int n = nt * 16;
   const int m_out = mt * 16;
@@ -345,8 +348,11 @@ void k_dense_prefill_wmma_k5sp_v28_128x128(
   const int l16 = lane & 15;
   const int hb = lane >> 4;
 
-  const int b = blockIdx.x;
-  const int m0 = (gridDim.y - 1 - blockIdx.y) * 128; // Reverse M-walk: hits hot tail of forward prologue in 32 MiB MALL!
+  // Optional zero-div 3D serpentine 4-col MALL raster swizzle (preserves reverse M-walk when gridDim.z == 1!)
+  const int b = (int)(blockIdx.z * gridDim.x + blockIdx.x);
+  if (b >= (mt >> 3)) return;
+  const int mb = (blockIdx.z & 1) ? (int)blockIdx.y : ((int)gridDim.y - 1 - (int)blockIdx.y);
+  const int m0 = mb * 128;
   const int i_dec = b * 8 + w;               // wave w decodes N-strip w into w_lds[w][0..1]
   const int n = nt * 16;
   const int m_out = mt * 16;
@@ -796,6 +802,11 @@ static inline dim3 k5sp_grid_3d_swz(int nb, int nm) {
   return dim3(gx, nm, (nb + gx - 1) / gx);
 }
 
+static inline dim3 k5sp_grid_3d_swz_cols(int nb, int nm, int sw_cols) {
+  const int gx = (sw_cols > 0 && nm >= 2 && nb > sw_cols) ? sw_cols : nb;
+  return dim3(gx, nm, (nb + gx - 1) / gx);
+}
+
 torch::Tensor repack_k5_packed(torch::Tensor qw) {
   TORCH_CHECK(qw.is_cuda() && qw.is_contiguous() && qw.dim() == 3 && qw.size(2) == 40 && qw.scalar_type() == torch::kInt32);
   const int64_t ntiles = qw.size(0) * qw.size(1);
@@ -812,7 +823,7 @@ torch::Tensor repack_k5_packed(torch::Tensor qw) {
 torch::Tensor dense_prefill_wmma_sp16(
     torch::Tensor p16, torch::Tensor p4, torch::Tensor xt, torch::Tensor tok,
     torch::Tensor scales, double cb, torch::Tensor sv,
-    c10::optional<torch::Tensor> bias, int64_t bm) {
+    c10::optional<torch::Tensor> bias, int64_t bm, int64_t swizzle_cols = 0) {
   TORCH_CHECK(p16.is_cuda() && p16.is_contiguous() && p16.dim() == 3 && p16.size(2) == 32);
   TORCH_CHECK(p4.is_cuda() && p4.is_contiguous() && p4.dim() == 3 && p4.size(2) == 8);
   const bool is_m256 = (xt.dim() == 4);
@@ -846,16 +857,16 @@ torch::Tensor dense_prefill_wmma_sp16(
     hipLaunchKernelGGL((k_dense_prefill_wmma_k5sp_v28_128x256_4x4<1, 0>), k5sp_grid_3d_swz(mt / 8, (M + 255) / 256), dim3(256), 0, st,
                        p16p, p4p, xp, tp, sp, (float)cb, svp, bp, yp, M, mt, nt);
   } else if (bm == 128) {
-    hipLaunchKernelGGL((k_dense_prefill_wmma_k5sp_v28_128x128<1>), dim3(mt / 8, (M + 127) / 128, 1), dim3(256), 0, st,
+    hipLaunchKernelGGL((k_dense_prefill_wmma_k5sp_v28_128x128<1>), k5sp_grid_3d_swz_cols(mt / 8, (M + 127) / 128, (int)swizzle_cols), dim3(256), 0, st,
                        p16p, p4p, xp, tp, sp, (float)cb, svp, bp, yp, M, mt, nt);
   } else if (bm == 16) {
-    hipLaunchKernelGGL((k_dense_prefill_wmma_k5sp<1, 1>), dim3(mt / 8, (M + 15) / 16, 1), dim3(256), 0, st,
+    hipLaunchKernelGGL((k_dense_prefill_wmma_k5sp<1, 1>), k5sp_grid_3d_swz_cols(mt / 8, (M + 15) / 16, (int)swizzle_cols), dim3(256), 0, st,
                        p16p, p4p, xp, tp, sp, (float)cb, svp, bp, yp, M, mt, nt);
   } else if (bm == 32) {
-    hipLaunchKernelGGL((k_dense_prefill_wmma_k5sp<2, 1>), dim3(mt / 8, (M + 31) / 32, 1), dim3(256), 0, st,
+    hipLaunchKernelGGL((k_dense_prefill_wmma_k5sp<2, 1>), k5sp_grid_3d_swz_cols(mt / 8, (M + 31) / 32, (int)swizzle_cols), dim3(256), 0, st,
                        p16p, p4p, xp, tp, sp, (float)cb, svp, bp, yp, M, mt, nt);
   } else {
-    hipLaunchKernelGGL((k_dense_prefill_wmma_k5sp<4, 1>), dim3(mt / 8, (M + 63) / 64, 1), dim3(256), 0, st,
+    hipLaunchKernelGGL((k_dense_prefill_wmma_k5sp<4, 1>), k5sp_grid_3d_swz_cols(mt / 8, (M + 63) / 64, (int)swizzle_cols), dim3(256), 0, st,
                        p16p, p4p, xp, tp, sp, (float)cb, svp, bp, yp, M, mt, nt);
   }
   return y;
@@ -865,7 +876,8 @@ torch::Tensor dense_prefill_wmma_unsplit(
     torch::Tensor qw, torch::Tensor xt, torch::Tensor tok,
     torch::Tensor scales, double cb, torch::Tensor sv,
     c10::optional<torch::Tensor> bias, int64_t bm,
-    c10::optional<torch::Tensor> accum_out = c10::nullopt) {
+    c10::optional<torch::Tensor> accum_out = c10::nullopt,
+    int64_t swizzle_cols = 0) {
   TORCH_CHECK(qw.is_cuda() && qw.is_contiguous() && qw.dim() == 3 && qw.size(2) == 40);
   const bool is_m256 = (xt.dim() == 4);
   TORCH_CHECK(xt.is_cuda() && xt.is_contiguous() && (xt.dim() == 2 || is_m256) && xt.scalar_type() == torch::kHalf);
@@ -909,16 +921,16 @@ torch::Tensor dense_prefill_wmma_unsplit(
     hipLaunchKernelGGL((k_dense_prefill_wmma_k5sp_v28_128x256_4x4<0, 0>), k5sp_grid_3d_swz(mt / 8, (M + 255) / 256), dim3(256), 0, st,
                        qwp, nullptr, xp, tp, sp, (float)cb, svp, bp, yp, M, mt, nt);
   } else if (bm == 128) {
-    hipLaunchKernelGGL((k_dense_prefill_wmma_k5sp_v28_128x128<0>), dim3(mt / 8, (M + 127) / 128, 1), dim3(256), 0, st,
+    hipLaunchKernelGGL((k_dense_prefill_wmma_k5sp_v28_128x128<0>), k5sp_grid_3d_swz_cols(mt / 8, (M + 127) / 128, (int)swizzle_cols), dim3(256), 0, st,
                        qwp, nullptr, xp, tp, sp, (float)cb, svp, bp, yp, M, mt, nt);
   } else if (bm == 16) {
-    hipLaunchKernelGGL((k_dense_prefill_wmma_k5sp<1, 0>), dim3(mt / 8, (M + 15) / 16, 1), dim3(256), 0, st,
+    hipLaunchKernelGGL((k_dense_prefill_wmma_k5sp<1, 0>), k5sp_grid_3d_swz_cols(mt / 8, (M + 15) / 16, (int)swizzle_cols), dim3(256), 0, st,
                        qwp, nullptr, xp, tp, sp, (float)cb, svp, bp, yp, M, mt, nt);
   } else if (bm == 32) {
-    hipLaunchKernelGGL((k_dense_prefill_wmma_k5sp<2, 0>), dim3(mt / 8, (M + 31) / 32, 1), dim3(256), 0, st,
+    hipLaunchKernelGGL((k_dense_prefill_wmma_k5sp<2, 0>), k5sp_grid_3d_swz_cols(mt / 8, (M + 31) / 32, (int)swizzle_cols), dim3(256), 0, st,
                        qwp, nullptr, xp, tp, sp, (float)cb, svp, bp, yp, M, mt, nt);
   } else {
-    hipLaunchKernelGGL((k_dense_prefill_wmma_k5sp<4, 0>), dim3(mt / 8, (M + 63) / 64, 1), dim3(256), 0, st,
+    hipLaunchKernelGGL((k_dense_prefill_wmma_k5sp<4, 0>), k5sp_grid_3d_swz_cols(mt / 8, (M + 63) / 64, (int)swizzle_cols), dim3(256), 0, st,
                        qwp, nullptr, xp, tp, sp, (float)cb, svp, bp, yp, M, mt, nt);
   }
   if (has_acc) {
@@ -3197,20 +3209,431 @@ std::vector<torch::Tensor> prologue_b16_m256(torch::Tensor x, torch::Tensor su) 
   return {xt, tok};
 }
 
+// ============================================================================
+// Single-Pass Zero-SplitK Wave32 F16-WMMA K=5 Kernel for M = 1..16
+// Replaces 2-subpass gemv_k5_unsplit_epi on tall K=5 matrices (lm_head, wq_b,
+// 65K shortlist) under DSpark-5 (M=5..16):
+//   - Grid: (mt/8), Block: 256 (8 waves = 128 rows = 1 exact FWHT-128 block!)
+//   - 20.0 KiB bank-conflict-free STR=10 wave-private LDS -> 3 WGs/CU on gfx1151!
+//   - ZERO split-K partials, ZERO atomics, ZERO GL2 fences, ZERO cross-wave sync in K-loop!
+//   - Nontemporal cold K=5 weight prefetch + cached xt[l16] + v_sad_hi_u8 + deferred VBIAS!
+// ============================================================================
+__global__ __launch_bounds__(256)
+void k_lmhead_k5_wmma_ns1(
+    const uint32_t* __restrict__ qw,      // [mt, nt, 40] uint32
+    const _Float16* __restrict__ xt,      // [M, nt*16] fp16
+    const float* __restrict__ xs,         // [M] fp32
+    const float* __restrict__ tok,        // [M] fp32
+    const __half* __restrict__ scales,    // [mt*16] fp16
+    float cb,
+    const uint8_t* __restrict__ sv,       // [mt*2] uint8
+    const uint16_t* __restrict__ bias,    // [mt*16] bf16 or nullptr
+    uint16_t* __restrict__ y,             // [M, mt*16] bf16
+    int M, int mt, int nt) {
+  constexpr int K = 5;
+  constexpr int STR = 10;  // 16 rows * 10 dwords: (row*10)%32 = 16 distinct even banks -> 0 bank conflicts on uint2!
+  union SharedMem {
+    uint32_t w_lds[8][4][16][STR];        // 20,480 B (20.0 KiB <= 21 KiB -> 3 WGs/CU!)
+    float    s_ep[16][128];               //  8,192 B (aliased in epilogue!)
+  };
+  __shared__ __attribute__((aligned(16))) SharedMem smem;
+
+  const int b = (int)blockIdx.x;
+  const int tid = (int)threadIdx.x;
+  const int w = tid >> 5;
+  const int lane = tid & 31;
+  const int g = lane >> 3;                // 0..3 -> K-tile j + g
+  const int q = lane & 7;                 // 0..7 -> row-pair 2*q, 2*q+1
+  const int l16 = lane & 15;
+  const int hb = lane >> 4;
+
+  const int i = b * 8 + w;
+  const int n = nt * 16;
+  const int m_out = mt * 16;
+  const bool m_valid = (l16 < M);
+  const _Float16* x_row = m_valid ? (xt + (size_t)l16 * n) : xt;
+  const size_t row_tile_base = (size_t)i * nt;
+
+  f8v acc = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+
+  // 2-stage register software prefetch of cold K=5 weights (nontemporal!)
+  u4v w4_cur = {0u, 0u, 0u, 0u};
+  uint32_t wl_cur = 0u;
+  if (g < nt) {
+    const uint32_t* tp0 = qw + (row_tile_base + g) * 40 + q * 5;
+    w4_cur = __builtin_nontemporal_load(reinterpret_cast<const u4va*>(tp0));
+    wl_cur = __builtin_nontemporal_load(tp0 + 4);
+  }
+
+  for (int j = 0; j < nt; j += 4) {
+    if (j + g < nt) {
+      uint32_t V[6];
+      V[0] = __builtin_amdgcn_permlane16(wl_cur, wl_cur, 0x65432107u, 0xedcba98fu, false, false);
+      V[1] = w4_cur.x; V[2] = w4_cur.y; V[3] = w4_cur.z; V[4] = w4_cur.w; V[5] = wl_cur;
+      uint32_t* L0 = smem.w_lds[w][g][2 * q];
+      uint32_t* L1 = smem.w_lds[w][g][2 * q + 1];
+      // Omit -1534.0f subtraction here (deferred to 1-op epilogue via xs[r]!)
+#define K5NS1_W0(u) L0[u] = val_f16bits2(ext16<16 + (2 * (u) + 1) * K>(V), ext16<16 + (2 * (u) + 2) * K>(V));
+#define K5NS1_W1(u) L1[u] = val_f16bits2(ext16<16 + (2 * ((u) + 8) + 1) * K>(V), ext16<16 + (2 * ((u) + 8) + 2) * K>(V));
+      K5NS1_W0(0) K5NS1_W0(1) K5NS1_W0(2) K5NS1_W0(3) K5NS1_W0(4) K5NS1_W0(5) K5NS1_W0(6) K5NS1_W0(7)
+      K5NS1_W1(0) K5NS1_W1(1) K5NS1_W1(2) K5NS1_W1(3) K5NS1_W1(4) K5NS1_W1(5) K5NS1_W1(6) K5NS1_W1(7)
+#undef K5NS1_W0
+#undef K5NS1_W1
+    }
+    // Wave-private LDS -> wave-only barrier (ZERO cross-wave __syncthreads() in K-loop!)
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "wavefront");
+    __builtin_amdgcn_wave_barrier();
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "wavefront");
+
+    // Prefetch next 4 K-tiles BEFORE all 4 Wave32 F16-WMMAs!
+    u4v w4_nxt = {0u, 0u, 0u, 0u};
+    uint32_t wl_nxt = 0u;
+    if (j + 4 + g < nt) {
+      const uint32_t* tpn = qw + (row_tile_base + (j + 4 + g)) * 40 + q * 5;
+      w4_nxt = __builtin_nontemporal_load(reinterpret_cast<const u4va*>(tpn));
+      wl_nxt = __builtin_nontemporal_load(tpn + 4);
+    }
+
+#pragma unroll
+    for (int t = 0; t < 4; ++t) {
+      if (j + t < nt) {
+        const uint2* ap = reinterpret_cast<const uint2*>(smem.w_lds[w][t][l16]);
+        const uint2 a0 = ap[0], a1 = ap[1], a2 = ap[2], a3 = ap[3];
+        const u2_128 au{make_uint4(a0.x, a0.y, a1.x, a1.y), make_uint4(a2.x, a2.y, a3.x, a3.y)};
+        const h16v af = __builtin_bit_cast(h16v, au);
+        u2_128 bu{make_uint4(0u, 0u, 0u, 0u), make_uint4(0u, 0u, 0u, 0u)};
+        if (m_valid) {
+          const uint4* xp = reinterpret_cast<const uint4*>(x_row + (j + t) * 16);
+          bu.a = xp[0]; bu.b = xp[1];
+        }
+        acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(af, __builtin_bit_cast(h16v, bu), acc);
+      }
+    }
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "wavefront");
+    __builtin_amdgcn_wave_barrier();
+    w4_cur = w4_nxt;
+    wl_cur = wl_nxt;
+  }
+
+  // Ensure all 8 waves finished reading w_lds before reusing smem.s_ep!
+  lds_barrier();
+  if (m_valid) {
+#pragma unroll
+    for (int e = 0; e < 8; ++e) smem.s_ep[l16][w * 16 + 2 * e + hb] = acc[e];
+  }
+  lds_barrier();
+
+  // In-register Wave32 DPP FWHT-128 epilogue across 8 waves (r = w, w + 8)
+  const int base = b * 128 + lane * 4;
+  if (w < M) {
+    const h4v hs = *reinterpret_cast<const h4v*>(scales + base);
+    const float sc[4] = {(float)hs.x * cb, (float)hs.y * cb, (float)hs.z * cb, (float)hs.w * cb};
+    const unsigned sg4 = (unsigned)sv[b * 16 + (lane >> 1)] >> ((lane & 1) * 4);
+    float bv[4] = {0.f, 0.f, 0.f, 0.f};
+    if (bias != nullptr) {
+      const uint2 br = *reinterpret_cast<const uint2*>(bias + base);
+      bv[0] = __uint_as_float((br.x & 0xFFFFu) << 16);
+      bv[1] = __uint_as_float(br.x & 0xFFFF0000u);
+      bv[2] = __uint_as_float((br.y & 0xFFFFu) << 16);
+      bv[3] = __uint_as_float(br.y & 0xFFFF0000u);
+    }
+    for (int r = w; r < M; r += 8) {
+      const float4 s4 = *reinterpret_cast<const float4*>(&smem.s_ep[r][lane * 4]);
+      const float c = 1534.0f * xs[r];
+      const float t = tok[r];
+      float v[4] = {
+        (s4.x - c) * sc[0] * t,
+        (s4.y - c) * sc[1] * t,
+        (s4.z - c) * sc[2] * t,
+        (s4.w - c) * sc[3] * t,
+      };
+      fwht128_wave(v, lane);
+      float o[4] = {
+        v[0] * (1.0f / 11.313708498984761f),
+        v[1] * (1.0f / 11.313708498984761f),
+        v[2] * (1.0f / 11.313708498984761f),
+        v[3] * (1.0f / 11.313708498984761f),
+      };
+      if (sg4 & 1u) o[0] = -o[0];
+      if (sg4 & 2u) o[1] = -o[1];
+      if (sg4 & 4u) o[2] = -o[2];
+      if (sg4 & 8u) o[3] = -o[3];
+      if (bias != nullptr) { o[0] += bv[0]; o[1] += bv[1]; o[2] += bv[2]; o[3] += bv[3]; }
+      const uint2 out_p = {f32_to_bf16x2_rne(o[0], o[1]), f32_to_bf16x2_rne(o[2], o[3])};
+      *reinterpret_cast<uint2*>(y + (size_t)r * m_out + base) = out_p;
+    }
+  }
+}
+
+torch::Tensor lmhead_k5_wmma_ns1(
+    torch::Tensor qw, torch::Tensor xt, torch::Tensor xs, torch::Tensor tok,
+    torch::Tensor scales, double cb, torch::Tensor sv, c10::optional<torch::Tensor> bias) {
+  TORCH_CHECK(qw.is_cuda() && qw.is_contiguous() && qw.dim() == 3 && qw.size(2) == 40);
+  TORCH_CHECK(xt.is_cuda() && xt.is_contiguous() && xt.dim() == 2 && xt.scalar_type() == torch::kHalf);
+  const int mt = (int)qw.size(0), nt = (int)qw.size(1), M = (int)xt.size(0);
+  TORCH_CHECK(M >= 1 && M <= 16 && (mt % 8) == 0 && nt >= 1 && xt.size(1) == nt * 16);
+  auto y = torch::empty({M, mt * 16}, qw.options().dtype(torch::kBFloat16));
+  auto st = c10::hip::getCurrentHIPStream().stream();
+  const uint16_t* bp = (bias.has_value() && bias->defined())
+      ? reinterpret_cast<const uint16_t*>(bias->data_ptr<at::BFloat16>()) : nullptr;
+  hipLaunchKernelGGL(
+      k_lmhead_k5_wmma_ns1, dim3(mt / 8), dim3(256), 0, st,
+      reinterpret_cast<const uint32_t*>(qw.data_ptr<int32_t>()),
+      reinterpret_cast<const _Float16*>(xt.data_ptr<at::Half>()),
+      xs.data_ptr<float>(), tok.data_ptr<float>(),
+      reinterpret_cast<const __half*>(scales.data_ptr<at::Half>()),
+      (float)cb, sv.data_ptr<uint8_t>(), bp,
+      reinterpret_cast<uint16_t*>(y.data_ptr<at::BFloat16>()),
+      M, mt, nt);
+  return y;
+}
+
+
+// ============================================================================
+// Track 2 Experiment: K=5 Wave32-SoA 5-Cache-Line Super-Tile ([mt, nt/4, 5, 32])
+// ============================================================================
+__global__ __launch_bounds__(256) void k_repack_k5_w32soa_inplace(
+    uint32_t* __restrict__ qw, int mt, int nt, int inverse) {
+  const int lane = threadIdx.x & 31;
+  const int w = threadIdx.x >> 5;
+  const int n_groups = nt >> 2;
+  const int gid = blockIdx.x * 8 + w;
+  const int total = mt * n_groups;
+  if (gid >= total) return;
+
+  __shared__ uint32_t tmp[8][160];
+  uint32_t* p = qw + (size_t)gid * 160;
+  const int g = lane >> 3;
+  const int q = lane & 7;
+
+  if (!inverse) {
+#pragma unroll
+    for (int k = 0; k < 5; ++k) tmp[w][k * 32 + lane] = p[g * 40 + q * 5 + k];
+    __syncwarp();
+#pragma unroll
+    for (int k = 0; k < 5; ++k) p[k * 32 + lane] = tmp[w][k * 32 + lane];
+  } else {
+#pragma unroll
+    for (int k = 0; k < 5; ++k) tmp[w][k * 32 + lane] = p[k * 32 + lane];
+    __syncwarp();
+#pragma unroll
+    for (int k = 0; k < 5; ++k) p[g * 40 + q * 5 + k] = tmp[w][k * 32 + lane];
+  }
+}
+
+template <int M>
+__device__ __forceinline__ void k5_w32soa_tile_loop(
+    const uint32_t* __restrict__ qrow,
+    const _Float16* __restrict__ xt,
+    int nt, int n, int lane, int phase_g,
+    float a0[M], float a1[M]) {
+  const int g = lane >> 3;
+  const int ng = nt >> 2;
+  if (ng <= 0) return;
+
+  uint32_t w0_c, w1_c, w2_c, w3_c, w4_c;
+  {
+    const int jg0 = (phase_g < ng) ? phase_g : 0;
+    const uint32_t* sp0 = qrow + (size_t)jg0 * 160;
+    w0_c = __builtin_nontemporal_load(sp0 +   0 + lane);
+    w1_c = __builtin_nontemporal_load(sp0 +  32 + lane);
+    w2_c = __builtin_nontemporal_load(sp0 +  64 + lane);
+    w3_c = __builtin_nontemporal_load(sp0 +  96 + lane);
+    w4_c = __builtin_nontemporal_load(sp0 + 128 + lane);
+  }
+
+  for (int sg = 0; sg < ng; ++sg) {
+    int jg = sg + phase_g;
+    if (jg >= ng) jg -= ng;
+    const int j = (jg << 2) + g;
+
+    h2v xv[M][4];
+#pragma unroll
+    for (int r = 0; r < M; ++r) {
+      const uint4 u0 = reinterpret_cast<const uint4*>(xt + (size_t)r * n + j * 16)[0];
+      xv[r][0] = as_h2(u0.x); xv[r][1] = as_h2(u0.y); xv[r][2] = as_h2(u0.z); xv[r][3] = as_h2(u0.w);
+    }
+
+    uint32_t V[6];
+    V[0] = __builtin_amdgcn_permlane16(w4_c, w4_c, 0x65432107u, 0xedcba98fu, false, false);
+    V[1] = w0_c; V[2] = w1_c; V[3] = w2_c; V[4] = w3_c; V[5] = w4_c;
+    __builtin_amdgcn_sched_barrier(0);
+
+#define K5S_DUAL(U0, U1)                                                                             \
+    {                                                                                                \
+      const h2v w0 = as_h2(val_f16bits2(ext16<16 + ((U0) + 1) * 5>(V), ext16<16 + ((U0) + 2) * 5>(V))); \
+      const h2v w1 = as_h2(val_f16bits2(ext16<16 + ((U1) + 1) * 5>(V), ext16<16 + ((U1) + 2) * 5>(V))); \
+      _Pragma("unroll") for (int r = 0; r < M; ++r) {                                                \
+        a0[r] = __builtin_amdgcn_fdot2(w0, xv[r][((U0) & 7) >> 1], a0[r], false);                    \
+        a1[r] = __builtin_amdgcn_fdot2(w1, xv[r][((U1) & 7) >> 1], a1[r], false);                    \
+      }                                                                                              \
+    }
+    K5S_DUAL(0, 18) K5S_DUAL(2, 16) K5S_DUAL(4, 22) K5S_DUAL(6, 20)
+    __builtin_amdgcn_sched_barrier(0);
+
+#pragma unroll
+    for (int r = 0; r < M; ++r) {
+      const uint4 u1 = reinterpret_cast<const uint4*>(xt + (size_t)r * n + j * 16)[1];
+      xv[r][0] = as_h2(u1.x); xv[r][1] = as_h2(u1.y); xv[r][2] = as_h2(u1.z); xv[r][3] = as_h2(u1.w);
+    }
+    __builtin_amdgcn_sched_barrier(0);
+
+    uint32_t w0_n = 0u, w1_n = 0u, w2_n = 0u, w3_n = 0u, w4_n = 0u;
+    if (sg + 1 < ng) {
+      int jgn = sg + 1 + phase_g;
+      if (jgn >= ng) jgn -= ng;
+      const uint32_t* spn = qrow + (size_t)jgn * 160;
+      w0_n = __builtin_nontemporal_load(spn +   0 + lane);
+      w1_n = __builtin_nontemporal_load(spn +  32 + lane);
+      w2_n = __builtin_nontemporal_load(spn +  64 + lane);
+      w3_n = __builtin_nontemporal_load(spn +  96 + lane);
+      w4_n = __builtin_nontemporal_load(spn + 128 + lane);
+    }
+    __builtin_amdgcn_sched_barrier(0);
+    K5S_DUAL(8, 26) K5S_DUAL(10, 24) K5S_DUAL(12, 30) K5S_DUAL(14, 28)
+#undef K5S_DUAL
+    w0_c = w0_n; w1_c = w1_n; w2_c = w2_n; w3_c = w3_n; w4_c = w4_n;
+  }
+}
+
+template <int M>
+__global__ __launch_bounds__(256) void k_gemv_k5_w32soa_ns1_128_w8(
+    const uint32_t* __restrict__ qw, const _Float16* __restrict__ xt,
+    const float* __restrict__ xs, const float* __restrict__ tok,
+    const __half* __restrict__ scales, float cb,
+    const uint8_t* __restrict__ sv, const uint16_t* __restrict__ bias,
+    uint16_t* __restrict__ y, int mt, int nt) {
+  __shared__ float o_lds[M][128];
+  const int lane = threadIdx.x & 31, w = threadIdx.x >> 5, b = blockIdx.x;
+  const int i = b * 8 + w, g = lane >> 3, q = lane & 7;
+  const int n = nt * 16, m = mt * 16;
+
+  float a0[M], a1[M];
+#pragma unroll
+  for (int r = 0; r < M; ++r) { a0[r] = 0.f; a1[r] = 0.f; }
+
+  const int ng = nt >> 2;
+  const int phase_g = (ng >= 16) ? (((w + b) & 7) * 2) : ((ng >= 4) ? ((w + b) & 3) : 0);
+  k5_w32soa_tile_loop<M>(qw + (size_t)i * nt * 40, xt, nt, n, lane, phase_g, a0, a1);
+
+#pragma unroll
+  for (int r = 0; r < M; ++r) {
+    a0[r] += shx<8>(a0[r]); a0[r] += shx<16>(a0[r]);
+    a1[r] += shx<8>(a1[r]); a1[r] += shx<16>(a1[r]);
+  }
+  if (g == 0) {
+#pragma unroll
+    for (int r = 0; r < M; ++r) {
+      o_lds[r][w * 16 + 2 * q]     = a0[r];
+      o_lds[r][w * 16 + 2 * q + 1] = a1[r];
+    }
+  }
+  __syncthreads();
+
+  if (w < M) {
+    const int base = b * 128 + lane * 4;
+    const float xsm = xs[w] * 1534.0f, tt = tok[w];
+    float v[4];
+#pragma unroll
+    for (int e = 0; e < 4; ++e)
+      v[e] = (o_lds[w][lane * 4 + e] - xsm) * __half2float(scales[base + e]) * cb * tt;
+    fwht128_wave(v, lane);
+    const unsigned sg4 = (unsigned)sv[b * 16 + (lane >> 1)] >> ((lane & 1) * 4);
+    float o[4] = {
+      v[0] * (1.0f / 11.313708498984761f), v[1] * (1.0f / 11.313708498984761f),
+      v[2] * (1.0f / 11.313708498984761f), v[3] * (1.0f / 11.313708498984761f),
+    };
+    if (sg4 & 1u) o[0] = -o[0]; if (sg4 & 2u) o[1] = -o[1];
+    if (sg4 & 4u) o[2] = -o[2]; if (sg4 & 8u) o[3] = -o[3];
+    if (bias != nullptr) {
+      const uint2 braw = *reinterpret_cast<const uint2*>(bias + base);
+      o[0] += __uint_as_float((braw.x & 0xFFFFu) << 16);
+      o[1] += __uint_as_float(braw.x & 0xFFFF0000u);
+      o[2] += __uint_as_float((braw.y & 0xFFFFu) << 16);
+      o[3] += __uint_as_float(braw.y & 0xFFFF0000u);
+    }
+    *reinterpret_cast<uint2*>(y + (size_t)w * m + base) = {f32_to_bf16x2_rne(o[0], o[1]), f32_to_bf16x2_rne(o[2], o[3])};
+  }
+}
+
+void repack_k5_w32soa_inplace(torch::Tensor qw, int64_t inverse) {
+  TORCH_CHECK(qw.is_contiguous() && qw.dim() == 3 && qw.size(2) == 40);
+  const int mt = (int)qw.size(0);
+  const int nt = (int)qw.size(1);
+  TORCH_CHECK((nt & 3) == 0, "nt must be multiple of 4");
+  const int total = mt * (nt >> 2);
+  hipStream_t s = at::hip::getCurrentHIPStream().stream();
+  hipLaunchKernelGGL(k_repack_k5_w32soa_inplace, dim3((total + 7) / 8), dim3(256), 0, s,
+                     reinterpret_cast<uint32_t*>(qw.data_ptr()), mt, nt, (int)inverse);
+}
+
+void gemv_k5_w32soa_ns1(
+    torch::Tensor qw, torch::Tensor xt, torch::Tensor xs, torch::Tensor tok,
+    torch::Tensor scales, double cb, torch::Tensor sv,
+    c10::optional<torch::Tensor> bias_opt, torch::Tensor y) {
+  const int mt = (int)qw.size(0), nt = (int)qw.size(1), M = (int)xt.size(0);
+  TORCH_CHECK((mt & 7) == 0 && (nt & 3) == 0 && (M == 1 || M == 4 || M == 5 || M == 8));
+  const uint16_t* bp = bias_opt.has_value() ? reinterpret_cast<const uint16_t*>(bias_opt->data_ptr()) : nullptr;
+  hipStream_t s = at::hip::getCurrentHIPStream().stream();
+  const dim3 grid(mt / 8);
+  const auto* qp = reinterpret_cast<const uint32_t*>(qw.data_ptr());
+  const auto* xp = reinterpret_cast<const _Float16*>(xt.data_ptr());
+  const auto* xsp = xs.data_ptr<float>();
+  const auto* tokp = tok.data_ptr<float>();
+  const auto* scp = reinterpret_cast<const __half*>(scales.data_ptr());
+  const auto* svp = sv.data_ptr<uint8_t>();
+  auto* yp = reinterpret_cast<uint16_t*>(y.data_ptr());
+  if (M == 1)      hipLaunchKernelGGL(k_gemv_k5_w32soa_ns1_128_w8<1>, grid, dim3(256), 0, s, qp, xp, xsp, tokp, scp, (float)cb, svp, bp, yp, mt, nt);
+  else if (M == 4) hipLaunchKernelGGL(k_gemv_k5_w32soa_ns1_128_w8<4>, grid, dim3(256), 0, s, qp, xp, xsp, tokp, scp, (float)cb, svp, bp, yp, mt, nt);
+  else if (M == 5) hipLaunchKernelGGL(k_gemv_k5_w32soa_ns1_128_w8<5>, grid, dim3(256), 0, s, qp, xp, xsp, tokp, scp, (float)cb, svp, bp, yp, mt, nt);
+  else if (M == 8) hipLaunchKernelGGL(k_gemv_k5_w32soa_ns1_128_w8<8>, grid, dim3(256), 0, s, qp, xp, xsp, tokp, scp, (float)cb, svp, bp, yp, mt, nt);
+}
+
+void gemv_k5_unsplit_ns1_bench(
+    torch::Tensor qw, torch::Tensor xt, torch::Tensor xs, torch::Tensor tok,
+    torch::Tensor scales, double cb, torch::Tensor sv,
+    c10::optional<torch::Tensor> bias_opt, torch::Tensor y) {
+  const int mt = (int)qw.size(0), nt = (int)qw.size(1), M = (int)xt.size(0);
+  TORCH_CHECK((mt & 7) == 0 && (M == 1 || M == 4 || M == 5 || M == 8));
+  const uint16_t* bp = bias_opt.has_value() ? reinterpret_cast<const uint16_t*>(bias_opt->data_ptr()) : nullptr;
+  hipStream_t s = at::hip::getCurrentHIPStream().stream();
+  const dim3 grid(mt / 8);
+  const auto* qp = reinterpret_cast<const uint32_t*>(qw.data_ptr());
+  const auto* xp = reinterpret_cast<const _Float16*>(xt.data_ptr());
+  const auto* xsp = xs.data_ptr<float>();
+  const auto* tokp = tok.data_ptr<float>();
+  const auto* scp = reinterpret_cast<const __half*>(scales.data_ptr());
+  const auto* svp = sv.data_ptr<uint8_t>();
+  auto* yp = reinterpret_cast<uint16_t*>(y.data_ptr());
+  if (M == 1)      hipLaunchKernelGGL(k_gemv_k5_unsplit_ns1_128_w8<1>, grid, dim3(256), 0, s, qp, xp, xsp, tokp, scp, (float)cb, svp, bp, yp, mt, nt);
+  else if (M == 4) hipLaunchKernelGGL(k_gemv_k5_unsplit_ns1_128_w8<4>, grid, dim3(256), 0, s, qp, xp, xsp, tokp, scp, (float)cb, svp, bp, yp, mt, nt);
+  else if (M == 5) hipLaunchKernelGGL(k_gemv_k5_unsplit_ns1_128_w8<5>, grid, dim3(256), 0, s, qp, xp, xsp, tokp, scp, (float)cb, svp, bp, yp, mt, nt);
+  else if (M == 8) hipLaunchKernelGGL(k_gemv_k5_unsplit_ns1_128_w8<8>, grid, dim3(256), 0, s, qp, xp, xsp, tokp, scp, (float)cb, svp, bp, yp, mt, nt);
+}
+
 PYBIND11_MODULE(ernie_k5_sp_prefill, m) {
+  m.def("repack_k5_w32soa_inplace", &repack_k5_w32soa_inplace);
+  m.def("gemv_k5_w32soa_ns1", &gemv_k5_w32soa_ns1);
+  m.def("gemv_k5_unsplit_ns1_bench", &gemv_k5_unsplit_ns1_bench);
+
   m.def("repack_k5_packed", &repack_k5_packed);
-  m.def("dense_prefill_wmma_sp16", &dense_prefill_wmma_sp16);
+  m.def("dense_prefill_wmma_sp16", &dense_prefill_wmma_sp16,
+        py::arg("p16"), py::arg("p4"), py::arg("xt"), py::arg("tok"),
+        py::arg("scales"), py::arg("cb"), py::arg("sv"),
+        py::arg("bias"), py::arg("bm"), py::arg("swizzle_cols") = 0);
   m.def("dense_prefill_wmma_unsplit", &dense_prefill_wmma_unsplit,
         py::arg("qw"), py::arg("xt"), py::arg("tok"),
         py::arg("scales"), py::arg("cb"), py::arg("sv"),
         py::arg("bias"), py::arg("bm"),
-        py::arg("accum_out") = c10::nullopt);
+        py::arg("accum_out") = c10::nullopt,
+        py::arg("swizzle_cols") = 0);
   m.attr("SUPPORTS_UNSPLIT_ACCUM_OUT") = true;
   m.def("gemv_k5_sp16_ns1", &gemv_k5_sp16_ns1);
   m.def("situ_and_mul_htr_prologue", &situ_and_mul_htr_prologue);
   m.def("rmsnorm_htr_prologue", &rmsnorm_htr_prologue);
   m.def("sigmoid_mul_htr_prologue", &sigmoid_mul_htr_prologue);
   m.def("gemv_k5_unsplit_epi", &gemv_k5_unsplit_epi);
+  m.def("lmhead_k5_wmma_ns1", &lmhead_k5_wmma_ns1);
   m.def("prologue_b16_m256", &prologue_b16_m256);
 }
 

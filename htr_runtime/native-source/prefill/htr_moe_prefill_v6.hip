@@ -528,3 +528,864 @@ torch::Tensor hpf3_forward(torch::Tensor x, torch::Tensor sorted_ids, torch::Ten
   }
   return out;
 }
+
+// ============================================================================
+// Fused PH 0 Gate+Up Shared-A1 + In-Register SwiGLU + su_down + FWHT128 + S2[p]
+// Eliminates:
+//   - 2x A1 DRAM reads (gate & up share identical A1 registers per K-step via Bs[0]/Bs[1]!)
+//   - 100% of Y1 [P, 1280] BF16 intermediate DRAM write + read!
+//   - Entire k_hpf3_act<1> kernel launch!
+// LDS = 20.5 KiB (identical to k_hpf2_gemm -> 3 WGs/CU on gfx1151!), 0 v_div_* ops!
+// ============================================================================
+struct Gemm0FusedArgs {
+  const _Float16* A1;      // [P, 2560] fp16
+  const float* S_in;       // [P] fp32 row sums of A1
+  const uint32_t* qw;
+  const int64_t* qoff;
+  const __half* scales;    // [E, 3840] fp16
+  const uint8_t* sv;       // [E, 480] uint8
+  const uint8_t* su;       // [E, 400] uint8 (su_down at +320)
+  const int32_t* sorted_ids;
+  const int32_t* expert_ids;
+  const int32_t* ntpp;
+  _Float16* A2;            // [P, 640] fp16 output (direct input to PH 1 down_proj!)
+  float* S_out;            // [P] fp32 zero-initialized before launch (atomicAdd across 5 sblks!)
+  unsigned* nsat;
+  int num_valid, pad;
+  float cb;
+};
+
+__global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(HPF2_WPE)))
+void k_hpf4_gemm0_fused_swiglu(Gemm0FusedArgs a) {
+  constexpr int K = 2560, NT = K / 16, NS = K / BKS;
+  __shared__ __attribute__((aligned(16))) uint32_t Bs[2][BN * RS];  // Bs[0]=gate, Bs[1]=up (20.48 KiB!)
+  __shared__ int32_t s_tok[BMW];
+
+  const int tid = threadIdx.x, wave = tid >> 5, lane = tid & 31, l16 = lane & 15;
+  const int y = blockIdx.y, sblk = blockIdx.x;  // sblk in 0..4 (128 channels of gate & up!)
+  const int nbt = a.ntpp[0] / BM;
+  if (y >= nbt) return;
+  const int e = a.expert_ids[y];
+  if (e < 0) return;
+  int nblk = 1;
+  if (y & 1) { if (a.expert_ids[y - 1] == e) return; }
+  else if (y + 1 < nbt && a.expert_ids[y + 1] == e) nblk = 2;
+  if (tid < BMW) s_tok[tid] = tid < BM * nblk ? a.sorted_ids[y * BM + tid] : a.num_valid;
+  __syncthreads();
+
+  const size_t pitch = (size_t)NT * NWT + a.pad;
+  const uint32_t* qm_g = a.qw + a.qoff[(size_t)e * 3 + 0] + (size_t)sblk * 8 * pitch;
+  const uint32_t* qm_u = a.qw + a.qoff[(size_t)e * 3 + 1] + (size_t)sblk * 8 * pitch;
+  const bool wave_active = s_tok[wave * 16] < a.num_valid;
+  const size_t prow = (size_t)y * BM + wave * 16;
+  const _Float16* arow = a.A1 + (prow + l16) * K;
+  const int n2 = tid & 127, h2i = tid >> 7, r = n2 & 15;
+  const uint32_t* strip_g = qm_g + (size_t)(n2 >> 4) * pitch;
+  const uint32_t* strip_u = qm_u + (size_t)(n2 >> 4) * pitch;
+
+  u32x4 a_cur[4], a_nxt[4];
+  uint32_t bG[3], bU[3], bG_nxt[3];
+  auto loadA = [&](u32x4* dst, int k0) {
+    if (wave_active) {
+#pragma unroll
+      for (int c = 0; c < 4; ++c) dst[c] = *(const u32x4*)(arow + k0 + 8 * c);
+    }
+  };
+  auto loadB = [&](const uint32_t* strip, uint32_t* br, int k0) {
+    const uint32_t* tile = strip + (size_t)(k0 / 16 + h2i) * NWT;
+    const u32x2 pr = *(const u32x2*)(tile + 2 * r);
+    br[0] = tile[(2 * r + NWT - 1) % NWT]; br[1] = pr[0]; br[2] = pr[1];
+  };
+  auto storeB = [&](int buf, const uint32_t* br) {
+    uint32_t o[8];
+    decode_row(br[0], br[1], br[2], o);
+    uint32_t* bs = Bs[buf];
+    *(u32x4*)(&bs[sw4(n2, 2 * h2i)])     = (u32x4){o[0], o[1], o[2], o[3]};
+    *(u32x4*)(&bs[sw4(n2, 2 * h2i + 1)]) = (u32x4){o[4], o[5], o[6], o[7]};
+  };
+
+  f32x8 acc_g[8], acc_u[8];
+#pragma unroll
+  for (int j = 0; j < 8; ++j) {
+    acc_g[j] = (f32x8){0, 0, 0, 0, 0, 0, 0, 0};
+    acc_u[j] = (f32x8){0, 0, 0, 0, 0, 0, 0, 0};
+  }
+
+  // Prologue: load s=0 A1 + gate + up, stage gate into Bs[0]
+  loadA(a_cur, 0);
+  loadB(strip_g, bG, 0);
+  loadB(strip_u, bU, 0);
+  storeB(0, bG);
+  __syncthreads();
+
+  for (int s = 0; s < NS; ++s) {
+    // Stage up(s) into Bs[1] while prefetches for s+1 launch behind gate(s) WMMAs!
+    storeB(1, bU);
+    if (s + 1 < NS) {
+      loadA(a_nxt, (s + 1) * BKS);
+      loadB(strip_g, bG_nxt, (s + 1) * BKS);
+    }
+    if (wave_active) {
+      const uint32_t* bs = Bs[0];
+#pragma unroll
+      for (int kc = 0; kc < 2; ++kc) {
+        u32x4 x0 = a_cur[2 * kc], x1 = a_cur[2 * kc + 1];
+        f16x16 af = __builtin_bit_cast(f16x16, (u32x8){x0[0], x0[1], x0[2], x0[3], x1[0], x1[1], x1[2], x1[3]});
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+          const int n = 16 * j + l16;
+          u32x4 y0 = *(const u32x4*)(&bs[sw4(n, 2 * kc)]);
+          u32x4 y1 = *(const u32x4*)(&bs[sw4(n, 2 * kc + 1)]);
+          f16x16 bf = __builtin_bit_cast(f16x16, (u32x8){y0[0], y0[1], y0[2], y0[3], y1[0], y1[1], y1[2], y1[3]});
+          acc_g[j] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(af, bf, acc_g[j]);
+        }
+      }
+    }
+    __syncthreads();  // Bs[1] (up[s]) ready, Bs[0] free for gate(s+1)!
+
+    if (s + 1 < NS) {
+      storeB(0, bG_nxt);
+      loadB(strip_u, bU, (s + 1) * BKS);
+    }
+    if (wave_active) {
+      const uint32_t* bs = Bs[1];
+#pragma unroll
+      for (int kc = 0; kc < 2; ++kc) {
+        u32x4 x0 = a_cur[2 * kc], x1 = a_cur[2 * kc + 1];
+        f16x16 af = __builtin_bit_cast(f16x16, (u32x8){x0[0], x0[1], x0[2], x0[3], x1[0], x1[1], x1[2], x1[3]});
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+          const int n = 16 * j + l16;
+          u32x4 y0 = *(const u32x4*)(&bs[sw4(n, 2 * kc)]);
+          u32x4 y1 = *(const u32x4*)(&bs[sw4(n, 2 * kc + 1)]);
+          f16x16 bf = __builtin_bit_cast(f16x16, (u32x8){y0[0], y0[1], y0[2], y0[3], y1[0], y1[1], y1[2], y1[3]});
+          acc_u[j] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(af, bf, acc_u[j]);
+        }
+      }
+    }
+#pragma unroll
+    for (int c = 0; c < 4; ++c) a_cur[c] = a_nxt[c];
+    __syncthreads();  // Bs[0] (gate[s+1]) ready, Bs[1] free for up(s+1)!
+  }
+
+  if (!wave_active) return;
+
+  // ---- 100% In-Register Fused Epilogue:
+  //   gate = sv_g * H128(sc_g * (acc_g - VBIAS*S_in)) / sqrt(128)
+  //   up   = sv_u * H128(sc_u * (acc_u - VBIAS*S_in)) / sqrt(128)
+  //   act  = su_down * (silu(gate) * up)
+  //   A2   = f16sat(H128(act) / sqrt(128)),  S_out[p] += sum_128(A2)
+  const int row0_g = sblk * 128;
+  const int row0_u = 640 + sblk * 128;
+  const __half* scl_g = a.scales + (size_t)e * 3840 + row0_g;
+  const __half* scl_u = a.scales + (size_t)e * 3840 + row0_u;
+  const uint8_t* sv_g = a.sv + (size_t)e * 480 + (row0_g >> 3);
+  const uint8_t* sv_u = a.sv + (size_t)e * 480 + (row0_u >> 3);
+  const uint8_t* su_d = a.su + (size_t)e * 400 + 320 + (row0_g >> 3);
+
+  float scg[8], scu[8];
+  uint32_t neg_g = 0u, neg_u = 0u, neg_d = 0u;
+#pragma unroll
+  for (int j = 0; j < 8; ++j) {
+    scg[j] = __half2float(scl_g[16 * j + l16]) * a.cb;
+    scu[j] = __half2float(scl_u[16 * j + l16]) * a.cb;
+    const int byte_i = 2 * j + (l16 >> 3);
+    const int bit_i = l16 & 7;
+    neg_g |= ((uint32_t)(sv_g[byte_i] >> bit_i) & 1u) << j;
+    neg_u |= ((uint32_t)(sv_u[byte_i] >> bit_i) & 1u) << j;
+    neg_d |= ((uint32_t)(su_d[byte_i] >> bit_i) & 1u) << j;
+  }
+
+  const int hrow = lane >> 4;
+  unsigned sat = 0u;
+#pragma unroll
+  for (int ei = 0; ei < 8; ++ei) {
+    const int rl = wave * 16 + 2 * ei + hrow;
+    const size_t p_idx = prow + 2 * ei + hrow;
+    const float bias = VBIAS * a.S_in[p_idx];
+    float vg[8], vu[8];
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      vg[j] = (acc_g[j][ei] - bias) * scg[j];
+      vu[j] = (acc_u[j][ei] - bias) * scu[j];
+    }
+    reg_stage8<1>(vg); reg_stage8<2>(vg); reg_stage8<4>(vg);
+    lane_stage8<1>(vg, lane); lane_stage8<2>(vg, lane); lane_stage8<4>(vg, lane); lane_stage8<8>(vg, lane);
+    reg_stage8<1>(vu); reg_stage8<2>(vu); reg_stage8<4>(vu);
+    lane_stage8<1>(vu, lane); lane_stage8<2>(vu, lane); lane_stage8<4>(vu, lane); lane_stage8<8>(vu, lane);
+
+    float va[8];
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      float gv = vg[j] * INV128;
+      float uv = vu[j] * INV128;
+      if ((neg_g >> j) & 1u) gv = -gv;
+      if ((neg_u >> j) & 1u) uv = -uv;
+      // Zero-div SiLU(gv) * uv using rcpf (0 v_div_* ops!)
+      const float d = 1.0f + __expf(-gv);
+      const float r0 = __builtin_amdgcn_rcpf(d);
+      const float inv_d = r0 * (2.0f - d * r0);  // 1-step NR -> full FP32 accuracy!
+      float act = (gv * inv_d) * uv;
+      if ((neg_d >> j) & 1u) act = -act;
+      va[j] = act;
+    }
+    reg_stage8<1>(va); reg_stage8<2>(va); reg_stage8<4>(va);
+    lane_stage8<1>(va, lane); lane_stage8<2>(va, lane); lane_stage8<4>(va, lane); lane_stage8<8>(va, lane);
+
+    if (s_tok[rl] < a.num_valid) {
+      _Float16* dst_r = a.A2 + p_idx * 640 + row0_g + l16;
+      float rsum = 0.0f;
+#pragma unroll
+      for (int j = 0; j < 8; ++j) {
+        const _Float16 h = f16sat(va[j] * INV128, sat);
+        dst_r[16 * j] = h;
+        rsum += (float)h;
+      }
+      // Half-wave reduction ONLY (lanes 0..15 vs 16..31 own distinct rows 2*ei+0 vs 2*ei+1!)
+      rsum += shx<1>(rsum);
+      rsum += shx<2>(rsum);
+      rsum += shx<4>(rsum);
+      rsum += shx<8>(rsum);
+      if (l16 == 0) atomicAdd(&a.S_out[p_idx], rsum);
+    }
+  }
+  if (sat) atomicAdd(a.nsat, sat);
+}
+
+// Drop-in fused forward alongside hpf3_forward (skips Y1 & k_hpf3_act<1> completely)
+torch::Tensor hpf4_fused_forward(
+    torch::Tensor x, torch::Tensor sorted_ids, torch::Tensor expert_ids, torch::Tensor ntpp, torch::Tensor w,
+    torch::Tensor qw, torch::Tensor qoff, torch::Tensor scales, torch::Tensor su, torch::Tensor sv, double cb,
+    int64_t K, int64_t pad, torch::Tensor A1, torch::Tensor A2, torch::Tensor Y2,
+    torch::Tensor S1, torch::Tensor S2, torch::Tensor inv, torch::Tensor nsat, int64_t stages) {
+  TORCH_CHECK(K == HK, "this build decodes K = 4 only");
+  TORCH_CHECK(x.is_cuda() && x.is_contiguous() && x.scalar_type() == torch::kBFloat16 && x.dim() == 2 && x.size(1) == 2560);
+  TORCH_CHECK(w.is_contiguous() && w.scalar_type() == torch::kFloat32 && w.dim() == 2 && w.size(0) == x.size(0) && w.size(1) <= 10);
+  const int T = x.size(0), topk = w.size(1), nv = T * topk, P = sorted_ids.numel();
+  TORCH_CHECK(P % BM == 0 && expert_ids.numel() == P / BM && A1.numel() >= (int64_t)P * 2560 &&
+              A2.numel() >= (int64_t)P * 640 && Y2.numel() >= (int64_t)P * 2560 &&
+              S1.numel() >= P && S2.numel() >= P && inv.numel() >= nv, "scratch too small");
+  auto st = at::cuda::getCurrentCUDAStream();
+  const int32_t* sid = sorted_ids.data_ptr<int32_t>();
+  const int32_t* eid = expert_ids.data_ptr<int32_t>();
+  unsigned* ns = reinterpret_cast<unsigned*>(nsat.data_ptr<int32_t>());
+  float* Sp1 = S1.data_ptr<float>();
+  float* Sp2 = S2.data_ptr<float>();
+  _Float16* a1 = reinterpret_cast<_Float16*>(A1.data_ptr<at::Half>());
+  _Float16* a2 = reinterpret_cast<_Float16*>(A2.data_ptr<at::Half>());
+  __hip_bfloat16* y2 = reinterpret_cast<__hip_bfloat16*>(Y2.data_ptr<at::BFloat16>());
+  const int pg = (P + 3) / 4;
+
+  if (stages & 1) {
+    hipLaunchKernelGGL((k_hpf3_act<0>), dim3(pg), dim3(128), 0, st,
+        reinterpret_cast<const __hip_bfloat16*>(x.data_ptr<at::BFloat16>()),
+        sid, eid, su.data_ptr<uint8_t>(), topk, nv, P, a1, Sp1, ns);
+  }
+  if (stages & 2) {
+    (void)hipMemsetAsync(Sp2, 0, (size_t)P * sizeof(float), st);
+    Gemm0FusedArgs fa;
+    fa.A1 = a1; fa.S_in = Sp1;
+    fa.qw = reinterpret_cast<const uint32_t*>(qw.data_ptr<int32_t>()); fa.qoff = qoff.data_ptr<int64_t>();
+    fa.scales = reinterpret_cast<const __half*>(scales.data_ptr<at::Half>());
+    fa.sv = sv.data_ptr<uint8_t>(); fa.su = su.data_ptr<uint8_t>();
+    fa.sorted_ids = sid; fa.expert_ids = eid; fa.ntpp = ntpp.data_ptr<int32_t>();
+    fa.A2 = a2; fa.S_out = Sp2; fa.nsat = ns;
+    fa.num_valid = nv; fa.pad = (int)pad; fa.cb = (float)cb;
+    hipLaunchKernelGGL(k_hpf4_gemm0_fused_swiglu, dim3(640 / BN, P / BM), dim3(256), 0, st, fa);
+  }
+  if (stages & 8) {
+    GemmArgs a;
+    a.A = a2; a.S = Sp2; a.Y = y2;
+    a.qw = reinterpret_cast<const uint32_t*>(qw.data_ptr<int32_t>()); a.qoff = qoff.data_ptr<int64_t>();
+    a.scales = reinterpret_cast<const __half*>(scales.data_ptr<at::Half>()); a.sv = sv.data_ptr<uint8_t>();
+    a.sorted_ids = sid; a.expert_ids = eid; a.ntpp = ntpp.data_ptr<int32_t>();
+    a.num_valid = nv; a.pad = (int)pad; a.cb = (float)cb;
+    hipLaunchKernelGGL((k_hpf2_gemm<1>), dim3(2560 / BN, P / BM), dim3(256), 0, st, a);
+  }
+  auto out = torch::empty({T, 2560}, x.options());
+  if (stages & 16) {
+    hipLaunchKernelGGL(k_hpf2_inv, dim3((P + 255) / 256), dim3(256), 0, st, sid, ntpp.data_ptr<int32_t>(), nv, inv.data_ptr<int32_t>());
+    hipLaunchKernelGGL(k_hpf3_reduce, dim3(T), dim3(320), 0, st, y2, inv.data_ptr<int32_t>(), w.data_ptr<float>(), topk,
+                       reinterpret_cast<__hip_bfloat16*>(out.data_ptr<at::BFloat16>()));
+  }
+  return out;
+}
+
+
+__global__ __launch_bounds__(256) void k_pack_hpf_gu_interleaved(
+    const uint32_t* __restrict__ qw,
+    const int64_t* __restrict__ qoff,
+    uint32_t* __restrict__ qgu,
+    int pad, int E) {
+  constexpr int NT = 2560 / 16, NS = NT / 2;
+  const int tid = threadIdx.x;
+  const int e = blockIdx.y;
+  const int sblk = blockIdx.x;
+  if (e >= E) return;
+  const size_t pitch = (size_t)NT * NWT + pad;
+  const uint32_t* base_g = qw + qoff[(size_t)e * 3 + 0] + (size_t)sblk * 8 * pitch;
+  const uint32_t* base_u = qw + qoff[(size_t)e * 3 + 1] + (size_t)sblk * 8 * pitch;
+  uint32_t* dst_base = qgu + ((size_t)e * 5 + sblk) * ((size_t)NS * 1024);
+  const int st = tid >> 5;
+  const int u = tid & 31;
+  for (int s = 0; s < NS; ++s) {
+    uint32_t* dg = dst_base + (size_t)s * 1024 + (size_t)st * (2 * NWT);
+    uint32_t* du = dg + 512;
+    const uint32_t* sg0 = base_g + (size_t)st * pitch + (size_t)(s * 2 + 0) * NWT;
+    const uint32_t* sg1 = base_g + (size_t)st * pitch + (size_t)(s * 2 + 1) * NWT;
+    const uint32_t* su0 = base_u + (size_t)st * pitch + (size_t)(s * 2 + 0) * NWT;
+    const uint32_t* su1 = base_u + (size_t)st * pitch + (size_t)(s * 2 + 1) * NWT;
+    dg[u]       = sg0[u];
+    dg[NWT + u] = sg1[u];
+    du[u]       = su0[u];
+    du[NWT + u] = su1[u];
+  }
+}
+
+// Identical register signature to k_hpf4_gemm0_fused_swiglu (a.qw carries interleaved qgu!)
+// -> 0 VGPR spills, 0 scratch, contiguous 4 KiB per K-step DRAM bursts!
+__global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(HPF2_WPE)))
+void k_hpf4_gemm0_fused_swiglu_inter(Gemm0FusedArgs a) {
+  constexpr int K = 2560, NT = K / 16, NS = K / BKS;
+  __shared__ __attribute__((aligned(16))) uint32_t Bs[2][BN * RS];
+  __shared__ int32_t s_tok[BMW];
+
+  const int tid = threadIdx.x, wave = tid >> 5, lane = tid & 31, l16 = lane & 15;
+  const int y = blockIdx.y, sblk = blockIdx.x;
+  const int nbt = a.ntpp[0] / BM;
+  if (y >= nbt) return;
+  const int e = a.expert_ids[y];
+  if (e < 0) return;
+  int nblk = 1;
+  if (y & 1) { if (a.expert_ids[y - 1] == e) return; }
+  else if (y + 1 < nbt && a.expert_ids[y + 1] == e) nblk = 2;
+  if (tid < BMW) s_tok[tid] = tid < BM * nblk ? a.sorted_ids[y * BM + tid] : a.num_valid;
+  __syncthreads();
+
+  const bool wave_active = s_tok[wave * 16] < a.num_valid;
+  const size_t prow = (size_t)y * BM + wave * 16;
+  const _Float16* arow = a.A1 + (prow + l16) * K;
+  const int n2 = tid & 127, h2i = tid >> 7, r = n2 & 15;
+  const uint32_t* base_es = a.qw + ((size_t)e * 5 + sblk) * ((size_t)NS * 1024) + (size_t)((n2 >> 4) * 2 + h2i) * NWT;
+
+  u32x4 a_cur[4], a_nxt[4];
+  uint32_t bG[3], bU[3], bG_nxt[3];
+  auto loadA = [&](u32x4* dst, int k0) {
+    if (wave_active) {
+#pragma unroll
+      for (int c = 0; c < 4; ++c) dst[c] = *(const u32x4*)(arow + k0 + 8 * c);
+    }
+  };
+  auto loadB_inter = [&](const uint32_t* tile, uint32_t* br) {
+    const u32x2 pr = *(const u32x2*)(tile + 2 * r);
+    br[0] = tile[(2 * r + NWT - 1) & (NWT - 1)];
+    br[1] = pr[0];
+    br[2] = pr[1];
+  };
+  auto storeB = [&](int buf, const uint32_t* br) {
+    uint32_t o[8];
+    decode_row(br[0], br[1], br[2], o);
+    uint32_t* bs = Bs[buf];
+    *(u32x4*)(&bs[sw4(n2, 2 * h2i)])     = (u32x4){o[0], o[1], o[2], o[3]};
+    *(u32x4*)(&bs[sw4(n2, 2 * h2i + 1)]) = (u32x4){o[4], o[5], o[6], o[7]};
+  };
+
+  f32x8 acc_g[8], acc_u[8];
+#pragma unroll
+  for (int j = 0; j < 8; ++j) {
+    acc_g[j] = (f32x8){0, 0, 0, 0, 0, 0, 0, 0};
+    acc_u[j] = (f32x8){0, 0, 0, 0, 0, 0, 0, 0};
+  }
+
+  loadA(a_cur, 0);
+  loadB_inter(base_es, bG);
+  loadB_inter(base_es + 512, bU);
+  storeB(0, bG);
+  __syncthreads();
+
+  for (int s = 0; s < NS; ++s) {
+    storeB(1, bU);
+    if (s + 1 < NS) {
+      loadA(a_nxt, (s + 1) * BKS);
+      loadB_inter(base_es + (size_t)(s + 1) * 1024, bG_nxt);
+    }
+    if (wave_active) {
+      const uint32_t* bs = Bs[0];
+#pragma unroll
+      for (int kc = 0; kc < 2; ++kc) {
+        u32x4 x0 = a_cur[2 * kc], x1 = a_cur[2 * kc + 1];
+        f16x16 af = __builtin_bit_cast(f16x16, (u32x8){x0[0], x0[1], x0[2], x0[3], x1[0], x1[1], x1[2], x1[3]});
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+          const int n = 16 * j + l16;
+          u32x4 y0 = *(const u32x4*)(&bs[sw4(n, 2 * kc)]);
+          u32x4 y1 = *(const u32x4*)(&bs[sw4(n, 2 * kc + 1)]);
+          f16x16 bf = __builtin_bit_cast(f16x16, (u32x8){y0[0], y0[1], y0[2], y0[3], y1[0], y1[1], y1[2], y1[3]});
+          acc_g[j] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(af, bf, acc_g[j]);
+        }
+      }
+    }
+    __syncthreads();
+
+    if (s + 1 < NS) {
+      storeB(0, bG_nxt);
+      loadB_inter(base_es + (size_t)(s + 1) * 1024 + 512, bU);
+    }
+    if (wave_active) {
+      const uint32_t* bs = Bs[1];
+#pragma unroll
+      for (int kc = 0; kc < 2; ++kc) {
+        u32x4 x0 = a_cur[2 * kc], x1 = a_cur[2 * kc + 1];
+        f16x16 af = __builtin_bit_cast(f16x16, (u32x8){x0[0], x0[1], x0[2], x0[3], x1[0], x1[1], x1[2], x1[3]});
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+          const int n = 16 * j + l16;
+          u32x4 y0 = *(const u32x4*)(&bs[sw4(n, 2 * kc)]);
+          u32x4 y1 = *(const u32x4*)(&bs[sw4(n, 2 * kc + 1)]);
+          f16x16 bf = __builtin_bit_cast(f16x16, (u32x8){y0[0], y0[1], y0[2], y0[3], y1[0], y1[1], y1[2], y1[3]});
+          acc_u[j] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(af, bf, acc_u[j]);
+        }
+      }
+    }
+#pragma unroll
+    for (int c = 0; c < 4; ++c) a_cur[c] = a_nxt[c];
+    __syncthreads();
+  }
+
+  if (!wave_active) return;
+
+  const int row0_g = sblk * 128;
+  const int row0_u = 640 + sblk * 128;
+  const __half* scl_g = a.scales + (size_t)e * 3840 + row0_g;
+  const __half* scl_u = a.scales + (size_t)e * 3840 + row0_u;
+  const uint8_t* sv_g = a.sv + (size_t)e * 480 + (row0_g >> 3);
+  const uint8_t* sv_u = a.sv + (size_t)e * 480 + (row0_u >> 3);
+  const uint8_t* su_d = a.su + (size_t)e * 400 + 320 + (row0_g >> 3);
+
+  float scg[8], scu[8];
+  uint32_t neg_g = 0u, neg_u = 0u, neg_d = 0u;
+#pragma unroll
+  for (int j = 0; j < 8; ++j) {
+    scg[j] = __half2float(scl_g[16 * j + l16]) * a.cb;
+    scu[j] = __half2float(scl_u[16 * j + l16]) * a.cb;
+    const int byte_i = 2 * j + (l16 >> 3);
+    const int bit_i = l16 & 7;
+    neg_g |= ((uint32_t)(sv_g[byte_i] >> bit_i) & 1u) << j;
+    neg_u |= ((uint32_t)(sv_u[byte_i] >> bit_i) & 1u) << j;
+    neg_d |= ((uint32_t)(su_d[byte_i] >> bit_i) & 1u) << j;
+  }
+
+  const int hrow = lane >> 4;
+  unsigned sat = 0u;
+#pragma unroll
+  for (int ei = 0; ei < 8; ++ei) {
+    const int rl = wave * 16 + 2 * ei + hrow;
+    const size_t p_idx = prow + 2 * ei + hrow;
+    const float bias = VBIAS * a.S_in[p_idx];
+    float vg[8], vu[8];
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      vg[j] = (acc_g[j][ei] - bias) * scg[j];
+      vu[j] = (acc_u[j][ei] - bias) * scu[j];
+    }
+    reg_stage8<1>(vg); reg_stage8<2>(vg); reg_stage8<4>(vg);
+    lane_stage8<1>(vg, lane); lane_stage8<2>(vg, lane); lane_stage8<4>(vg, lane); lane_stage8<8>(vg, lane);
+    reg_stage8<1>(vu); reg_stage8<2>(vu); reg_stage8<4>(vu);
+    lane_stage8<1>(vu, lane); lane_stage8<2>(vu, lane); lane_stage8<4>(vu, lane); lane_stage8<8>(vu, lane);
+
+    float va[8];
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      float gv = vg[j] * INV128;
+      float uv = vu[j] * INV128;
+      if ((neg_g >> j) & 1u) gv = -gv;
+      if ((neg_u >> j) & 1u) uv = -uv;
+      const float d = 1.0f + __expf(-gv);
+      const float r0 = __builtin_amdgcn_rcpf(d);
+      const float inv_d = r0 * (2.0f - d * r0);
+      float act = (gv * inv_d) * uv;
+      if ((neg_d >> j) & 1u) act = -act;
+      va[j] = act;
+    }
+    reg_stage8<1>(va); reg_stage8<2>(va); reg_stage8<4>(va);
+    lane_stage8<1>(va, lane); lane_stage8<2>(va, lane); lane_stage8<4>(va, lane); lane_stage8<8>(va, lane);
+
+    if (s_tok[rl] < a.num_valid) {
+      _Float16* dst_r = a.A2 + p_idx * 640 + row0_g + l16;
+      float rsum = 0.0f;
+#pragma unroll
+      for (int j = 0; j < 8; ++j) {
+        const _Float16 h = f16sat(va[j] * INV128, sat);
+        dst_r[16 * j] = h;
+        rsum += (float)h;
+      }
+      rsum += shx<1>(rsum); rsum += shx<2>(rsum); rsum += shx<4>(rsum); rsum += shx<8>(rsum);
+      if (l16 == 0) atomicAdd(&a.S_out[p_idx], rsum);
+    }
+  }
+  if (sat) atomicAdd(a.nsat, sat);
+}
+
+torch::Tensor pack_hpf_gu_interleaved(torch::Tensor qw, torch::Tensor qoff, int64_t pad, int64_t E) {
+  auto qgu = torch::empty({E * 5 * 80 * 1024}, torch::TensorOptions().dtype(torch::kInt32).device(qw.device()));
+  auto st = at::cuda::getCurrentCUDAStream();
+  hipLaunchKernelGGL(k_pack_hpf_gu_interleaved, dim3(5, (unsigned)E), dim3(256), 0, st,
+      reinterpret_cast<const uint32_t*>(qw.data_ptr<int32_t>()), qoff.data_ptr<int64_t>(),
+      reinterpret_cast<uint32_t*>(qgu.data_ptr<int32_t>()), (int)pad, (int)E);
+  return qgu;
+}
+
+torch::Tensor hpf4_fused_inter_forward(
+    torch::Tensor x, torch::Tensor sorted_ids, torch::Tensor expert_ids, torch::Tensor ntpp, torch::Tensor w,
+    torch::Tensor qw, torch::Tensor qgu, torch::Tensor qoff, torch::Tensor scales, torch::Tensor su, torch::Tensor sv, double cb,
+    int64_t K, int64_t pad, torch::Tensor A1, torch::Tensor A2, torch::Tensor Y2,
+    torch::Tensor S1, torch::Tensor S2, torch::Tensor inv, torch::Tensor nsat, int64_t stages) {
+  const int T = x.size(0), topk = w.size(1), nv = T * topk, P = sorted_ids.numel();
+  auto st = at::cuda::getCurrentCUDAStream();
+  const int32_t* sid = sorted_ids.data_ptr<int32_t>();
+  const int32_t* eid = expert_ids.data_ptr<int32_t>();
+  unsigned* ns = reinterpret_cast<unsigned*>(nsat.data_ptr<int32_t>());
+  float* Sp1 = S1.data_ptr<float>();
+  float* Sp2 = S2.data_ptr<float>();
+  _Float16* a1 = reinterpret_cast<_Float16*>(A1.data_ptr<at::Half>());
+  _Float16* a2 = reinterpret_cast<_Float16*>(A2.data_ptr<at::Half>());
+  __hip_bfloat16* y2 = reinterpret_cast<__hip_bfloat16*>(Y2.data_ptr<at::BFloat16>());
+  const int pg = (P + 3) / 4;
+
+  if (stages & 1) {
+    hipLaunchKernelGGL((k_hpf3_act<0>), dim3(pg), dim3(128), 0, st,
+        reinterpret_cast<const __hip_bfloat16*>(x.data_ptr<at::BFloat16>()),
+        sid, eid, su.data_ptr<uint8_t>(), topk, nv, P, a1, Sp1, ns);
+  }
+  if (stages & 2) {
+    (void)hipMemsetAsync(Sp2, 0, (size_t)P * sizeof(float), st);
+    Gemm0FusedArgs fa;
+    fa.A1 = a1; fa.S_in = Sp1;
+    fa.qw = reinterpret_cast<const uint32_t*>(qgu.data_ptr<int32_t>()); fa.qoff = qoff.data_ptr<int64_t>();
+    fa.scales = reinterpret_cast<const __half*>(scales.data_ptr<at::Half>());
+    fa.sv = sv.data_ptr<uint8_t>(); fa.su = su.data_ptr<uint8_t>();
+    fa.sorted_ids = sid; fa.expert_ids = eid; fa.ntpp = ntpp.data_ptr<int32_t>();
+    fa.A2 = a2; fa.S_out = Sp2; fa.nsat = ns;
+    fa.num_valid = nv; fa.pad = (int)pad; fa.cb = (float)cb;
+    hipLaunchKernelGGL(k_hpf4_gemm0_fused_swiglu_inter, dim3(640 / BN, P / BM), dim3(256), 0, st, fa);
+  }
+  if (stages & 8) {
+    GemmArgs a;
+    a.A = a2; a.S = Sp2; a.Y = y2;
+    a.qw = reinterpret_cast<const uint32_t*>(qw.data_ptr<int32_t>()); a.qoff = qoff.data_ptr<int64_t>();
+    a.scales = reinterpret_cast<const __half*>(scales.data_ptr<at::Half>()); a.sv = sv.data_ptr<uint8_t>();
+    a.sorted_ids = sid; a.expert_ids = eid; a.ntpp = ntpp.data_ptr<int32_t>();
+    a.num_valid = nv; a.pad = (int)pad; a.cb = (float)cb;
+    hipLaunchKernelGGL((k_hpf2_gemm<1>), dim3(2560 / BN, P / BM), dim3(256), 0, st, a);
+  }
+  auto out = torch::empty({T, 2560}, x.options());
+  if (stages & 16) {
+    hipLaunchKernelGGL(k_hpf2_inv, dim3((P + 255) / 256), dim3(256), 0, st, sid, ntpp.data_ptr<int32_t>(), nv, inv.data_ptr<int32_t>());
+    hipLaunchKernelGGL(k_hpf3_reduce, dim3(T), dim3(320), 0, st, y2, inv.data_ptr<int32_t>(), w.data_ptr<float>(), topk,
+                       reinterpret_cast<__hip_bfloat16*>(out.data_ptr<at::BFloat16>()));
+  }
+  return out;
+}
+
+
+// ============================================================================
+// Shared per-layer experts.su fast-path (reduces Act0 FWHT and A1 scratch by topk)
+// 1) k_hpf4_act0_shared_su: computes H128(su[0] * x[t]) ONLY T times (not T*topk!),
+//    writing compact [T, 2560] A1_tok (8x-10x smaller -> stays 100% MALL-hot!).
+// 2) k_hpf4_gemm0_fused_swiglu_inter_shsu: gathers A1_tok[sid / topk] directly
+//    from MALL-hot A1_tok alongside 4 KiB interleaved gate_up weights!
+// ============================================================================
+__global__ __launch_bounds__(128) void k_hpf4_act0_shared_su(
+    const __hip_bfloat16* __restrict__ src,
+    const uint8_t* __restrict__ su0,
+    int T, _Float16* __restrict__ dst_tok, float* __restrict__ S_tok,
+    unsigned* __restrict__ nsat) {
+  constexpr int D = 2560, NB = D / 128;
+  const int lane = threadIdx.x & 31, w = threadIdx.x >> 5;
+  const int t = blockIdx.x * 4 + w;
+  if (t >= T) return;
+  _Float16* out = dst_tok + (size_t)t * D;
+  unsigned sat = 0;
+  float vpart[8];
+#pragma unroll
+  for (int i = 0; i < 8; ++i) vpart[i] = 0.f;
+#pragma unroll
+  for (int blk = 0; blk < NB; ++blk) {
+    const int c0 = blk * 128 + 4 * lane;
+    const uint2 raw = *reinterpret_cast<const uint2*>(src + (size_t)t * D + c0);
+    const uint32_t r2[2] = {raw.x, raw.y};
+    float v[4];
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+      const uint32_t bits = (r2[k >> 1] >> (16 * (k & 1))) & 0xFFFFu;
+      float val = __uint_as_float(bits << 16);
+      const int c = c0 + k;
+      v[k] = ((su0[c >> 3] >> (c & 7)) & 1) ? -val : val;
+    }
+    fwht_stage<1>(v, lane); fwht_stage<2>(v, lane); fwht_stage<4>(v, lane);
+    fwht_stage<8>(v, lane); fwht_stage<16>(v, lane);
+    float b0 = v[0] + v[1], b1 = v[0] - v[1], b2 = v[2] + v[3], b3 = v[2] - v[3];
+    float h0 = (b0 + b2) * INV128, h1 = (b1 + b3) * INV128, h2 = (b0 - b2) * INV128, h3 = (b1 - b3) * INV128;
+    const _Float16 f0 = f16sat(h0, sat), f1 = f16sat(h1, sat), f2 = f16sat(h2, sat), f3 = f16sat(h3, sat);
+    const uint32_t p0 = (uint32_t)__builtin_bit_cast(uint16_t, f0) | ((uint32_t)__builtin_bit_cast(uint16_t, f1) << 16);
+    const uint32_t p1 = (uint32_t)__builtin_bit_cast(uint16_t, f2) | ((uint32_t)__builtin_bit_cast(uint16_t, f3) << 16);
+    *reinterpret_cast<uint2*>(out + c0) = {p0, p1};
+    vpart[blk & 7] += ((float)f0 + (float)f1) + ((float)f2 + (float)f3);
+  }
+  float sum = ((vpart[0] + vpart[1]) + (vpart[2] + vpart[3])) + ((vpart[4] + vpart[5]) + (vpart[6] + vpart[7]));
+  sum += shx<1>(sum); sum += shx<2>(sum); sum += shx<4>(sum); sum += shx<8>(sum); sum += shx<16>(sum);
+  if (lane == 0) S_tok[t] = sum;
+  if (sat) atomicAdd(nsat, sat);
+}
+
+// Fast integer division by small topk (1..16) without v_div_* (0 v_div_* invariant!)
+__device__ __forceinline__ int fast_div_topk(int sid, int topk, uint32_t mult, int shift) {
+  return (int)(((uint64_t)(uint32_t)sid * (uint64_t)mult) >> shift);
+}
+
+__global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(HPF2_WPE)))
+void k_hpf4_gemm0_fused_swiglu_inter_shsu(Gemm0FusedArgs a, uint32_t topk_mult, int topk_shift) {
+  constexpr int K = 2560, NT = K / 16, NS = K / BKS;
+  __shared__ __attribute__((aligned(16))) uint32_t Bs[2][BN * RS];
+  __shared__ int32_t s_tok[BMW];
+
+  const int tid = threadIdx.x, wave = tid >> 5, lane = tid & 31, l16 = lane & 15;
+  const int y = blockIdx.y, sblk = blockIdx.x;
+  const int nbt = a.ntpp[0] / BM;
+  if (y >= nbt) return;
+  const int e = a.expert_ids[y];
+  if (e < 0) return;
+  int nblk = 1;
+  if (y & 1) { if (a.expert_ids[y - 1] == e) return; }
+  else if (y + 1 < nbt && a.expert_ids[y + 1] == e) nblk = 2;
+  if (tid < BMW) {
+    int raw = (tid < BM * nblk) ? a.sorted_ids[y * BM + tid] : a.num_valid;
+    // Store original token index directly (or -1 for padding) -> ZERO div inside K-loop!
+    s_tok[tid] = (raw < a.num_valid) ? fast_div_topk(raw, 0, topk_mult, topk_shift) : -1;
+  }
+  __syncthreads();
+
+  const bool wave_active = (s_tok[wave * 16] >= 0);
+  const size_t prow = (size_t)y * BM + wave * 16;
+  const int my_tok = s_tok[wave * 16 + l16];
+  const _Float16* arow = (my_tok >= 0) ? (a.A1 + (size_t)my_tok * K) : a.A1;
+  const int n2 = tid & 127, h2i = tid >> 7, r = n2 & 15;
+  const uint32_t* base_es = a.qw + ((size_t)e * 5 + sblk) * ((size_t)NS * 1024) + (size_t)((n2 >> 4) * 2 + h2i) * NWT;
+
+  u32x4 a_cur[4], a_nxt[4];
+  uint32_t bG[3], bU[3], bG_nxt[3];
+  auto loadA = [&](u32x4* dst, int k0) {
+    if (wave_active) {
+#pragma unroll
+      for (int c = 0; c < 4; ++c) dst[c] = *(const u32x4*)(arow + k0 + 8 * c);
+    }
+  };
+  auto loadB_inter = [&](const uint32_t* tile, uint32_t* br) {
+    const u32x2 pr = *(const u32x2*)(tile + 2 * r);
+    br[0] = tile[(2 * r + NWT - 1) & (NWT - 1)];
+    br[1] = pr[0];
+    br[2] = pr[1];
+  };
+  auto storeB = [&](int buf, const uint32_t* br) {
+    uint32_t o[8];
+    decode_row(br[0], br[1], br[2], o);
+    uint32_t* bs = Bs[buf];
+    *(u32x4*)(&bs[sw4(n2, 2 * h2i)])     = (u32x4){o[0], o[1], o[2], o[3]};
+    *(u32x4*)(&bs[sw4(n2, 2 * h2i + 1)]) = (u32x4){o[4], o[5], o[6], o[7]};
+  };
+
+  f32x8 acc_g[8], acc_u[8];
+#pragma unroll
+  for (int j = 0; j < 8; ++j) {
+    acc_g[j] = (f32x8){0, 0, 0, 0, 0, 0, 0, 0};
+    acc_u[j] = (f32x8){0, 0, 0, 0, 0, 0, 0, 0};
+  }
+
+  loadA(a_cur, 0);
+  loadB_inter(base_es, bG);
+  loadB_inter(base_es + 512, bU);
+  storeB(0, bG);
+  __syncthreads();
+
+  for (int s = 0; s < NS; ++s) {
+    storeB(1, bU);
+    if (s + 1 < NS) {
+      loadA(a_nxt, (s + 1) * BKS);
+      loadB_inter(base_es + (size_t)(s + 1) * 1024, bG_nxt);
+    }
+    if (wave_active) {
+      const uint32_t* bs = Bs[0];
+#pragma unroll
+      for (int kc = 0; kc < 2; ++kc) {
+        u32x4 x0 = a_cur[2 * kc], x1 = a_cur[2 * kc + 1];
+        f16x16 af = __builtin_bit_cast(f16x16, (u32x8){x0[0], x0[1], x0[2], x0[3], x1[0], x1[1], x1[2], x1[3]});
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+          const int n = 16 * j + l16;
+          u32x4 y0 = *(const u32x4*)(&bs[sw4(n, 2 * kc)]);
+          u32x4 y1 = *(const u32x4*)(&bs[sw4(n, 2 * kc + 1)]);
+          f16x16 bf = __builtin_bit_cast(f16x16, (u32x8){y0[0], y0[1], y0[2], y0[3], y1[0], y1[1], y1[2], y1[3]});
+          acc_g[j] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(af, bf, acc_g[j]);
+        }
+      }
+    }
+    __syncthreads();
+
+    if (s + 1 < NS) {
+      storeB(0, bG_nxt);
+      loadB_inter(base_es + (size_t)(s + 1) * 1024 + 512, bU);
+    }
+    if (wave_active) {
+      const uint32_t* bs = Bs[1];
+#pragma unroll
+      for (int kc = 0; kc < 2; ++kc) {
+        u32x4 x0 = a_cur[2 * kc], x1 = a_cur[2 * kc + 1];
+        f16x16 af = __builtin_bit_cast(f16x16, (u32x8){x0[0], x0[1], x0[2], x0[3], x1[0], x1[1], x1[2], x1[3]});
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+          const int n = 16 * j + l16;
+          u32x4 y0 = *(const u32x4*)(&bs[sw4(n, 2 * kc)]);
+          u32x4 y1 = *(const u32x4*)(&bs[sw4(n, 2 * kc + 1)]);
+          f16x16 bf = __builtin_bit_cast(f16x16, (u32x8){y0[0], y0[1], y0[2], y0[3], y1[0], y1[1], y1[2], y1[3]});
+          acc_u[j] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(af, bf, acc_u[j]);
+        }
+      }
+    }
+#pragma unroll
+    for (int c = 0; c < 4; ++c) a_cur[c] = a_nxt[c];
+    __syncthreads();
+  }
+
+  if (!wave_active) return;
+
+  const int row0_g = sblk * 128;
+  const int row0_u = 640 + sblk * 128;
+  const __half* scl_g = a.scales + (size_t)e * 3840 + row0_g;
+  const __half* scl_u = a.scales + (size_t)e * 3840 + row0_u;
+  const uint8_t* sv_g = a.sv + (size_t)e * 480 + (row0_g >> 3);
+  const uint8_t* sv_u = a.sv + (size_t)e * 480 + (row0_u >> 3);
+  const uint8_t* su_d = a.su + (size_t)e * 400 + 320 + (row0_g >> 3);
+
+  float scg[8], scu[8];
+  uint32_t neg_g = 0u, neg_u = 0u, neg_d = 0u;
+#pragma unroll
+  for (int j = 0; j < 8; ++j) {
+    scg[j] = __half2float(scl_g[16 * j + l16]) * a.cb;
+    scu[j] = __half2float(scl_u[16 * j + l16]) * a.cb;
+    const int byte_i = 2 * j + (l16 >> 3);
+    const int bit_i = l16 & 7;
+    neg_g |= ((uint32_t)(sv_g[byte_i] >> bit_i) & 1u) << j;
+    neg_u |= ((uint32_t)(sv_u[byte_i] >> bit_i) & 1u) << j;
+    neg_d |= ((uint32_t)(su_d[byte_i] >> bit_i) & 1u) << j;
+  }
+
+  const int hrow = lane >> 4;
+  unsigned sat = 0u;
+#pragma unroll
+  for (int ei = 0; ei < 8; ++ei) {
+    const int rl = wave * 16 + 2 * ei + hrow;
+    const int tok_i = s_tok[rl];
+    if (tok_i < 0) continue;
+    const size_t p_idx = prow + 2 * ei + hrow;
+    const float bias = VBIAS * a.S_in[tok_i];
+    float vg[8], vu[8];
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      vg[j] = (acc_g[j][ei] - bias) * scg[j];
+      vu[j] = (acc_u[j][ei] - bias) * scu[j];
+    }
+    reg_stage8<1>(vg); reg_stage8<2>(vg); reg_stage8<4>(vg);
+    lane_stage8<1>(vg, lane); lane_stage8<2>(vg, lane); lane_stage8<4>(vg, lane); lane_stage8<8>(vg, lane);
+    reg_stage8<1>(vu); reg_stage8<2>(vu); reg_stage8<4>(vu);
+    lane_stage8<1>(vu, lane); lane_stage8<2>(vu, lane); lane_stage8<4>(vu, lane); lane_stage8<8>(vu, lane);
+
+    float va[8];
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      float gv = vg[j] * INV128;
+      float uv = vu[j] * INV128;
+      if ((neg_g >> j) & 1u) gv = -gv;
+      if ((neg_u >> j) & 1u) uv = -uv;
+      const float d = 1.0f + __expf(-gv);
+      const float r0 = __builtin_amdgcn_rcpf(d);
+      const float inv_d = r0 * (2.0f - d * r0);
+      float act = (gv * inv_d) * uv;
+      if ((neg_d >> j) & 1u) act = -act;
+      va[j] = act;
+    }
+    reg_stage8<1>(va); reg_stage8<2>(va); reg_stage8<4>(va);
+    lane_stage8<1>(va, lane); lane_stage8<2>(va, lane); lane_stage8<4>(va, lane); lane_stage8<8>(va, lane);
+
+    _Float16* dst_r = a.A2 + p_idx * 640 + row0_g + l16;
+    float rsum = 0.0f;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      const _Float16 h = f16sat(va[j] * INV128, sat);
+      dst_r[16 * j] = h;
+      rsum += (float)h;
+    }
+    rsum += shx<1>(rsum); rsum += shx<2>(rsum); rsum += shx<4>(rsum); rsum += shx<8>(rsum);
+    if (l16 == 0) atomicAdd(&a.S_out[p_idx], rsum);
+  }
+  if (sat) atomicAdd(a.nsat, sat);
+}
+
+torch::Tensor hpf4_fused_inter_shsu_forward(
+    torch::Tensor x, torch::Tensor sorted_ids, torch::Tensor expert_ids, torch::Tensor ntpp, torch::Tensor w,
+    torch::Tensor qw, torch::Tensor qgu, torch::Tensor qoff, torch::Tensor scales, torch::Tensor su, torch::Tensor sv, double cb,
+    int64_t K, int64_t pad, torch::Tensor A1_tok, torch::Tensor A2, torch::Tensor Y2,
+    torch::Tensor S1_tok, torch::Tensor S2, torch::Tensor inv, torch::Tensor nsat, int64_t stages) {
+  const int T = x.size(0), topk = w.size(1), nv = T * topk, P = sorted_ids.numel();
+  auto st = at::cuda::getCurrentCUDAStream();
+  const int32_t* sid = sorted_ids.data_ptr<int32_t>();
+  const int32_t* eid = expert_ids.data_ptr<int32_t>();
+  unsigned* ns = reinterpret_cast<unsigned*>(nsat.data_ptr<int32_t>());
+  float* Sp1 = S1_tok.data_ptr<float>();
+  float* Sp2 = S2.data_ptr<float>();
+  _Float16* a1 = reinterpret_cast<_Float16*>(A1_tok.data_ptr<at::Half>());
+  _Float16* a2 = reinterpret_cast<_Float16*>(A2.data_ptr<at::Half>());
+  __hip_bfloat16* y2 = reinterpret_cast<__hip_bfloat16*>(Y2.data_ptr<at::BFloat16>());
+
+  // Compute exact magic reciprocal for integer division by topk (1..16) -> 0 v_div_* on GPU!
+  uint32_t mult = 1u; int shift = 0;
+  if ((topk & (topk - 1)) == 0) {
+    while ((1 << shift) < topk) ++shift;
+  } else {
+    shift = 32;
+    mult = (uint32_t)((((uint64_t)1 << shift) + (uint64_t)topk - 1u) / (uint64_t)topk);
+  }
+
+  if (stages & 1) {
+    hipLaunchKernelGGL(k_hpf4_act0_shared_su, dim3((T + 3) / 4), dim3(128), 0, st,
+        reinterpret_cast<const __hip_bfloat16*>(x.data_ptr<at::BFloat16>()),
+        su.data_ptr<uint8_t>(), T, a1, Sp1, ns);
+  }
+  if (stages & 2) {
+    (void)hipMemsetAsync(Sp2, 0, (size_t)P * sizeof(float), st);
+    Gemm0FusedArgs fa;
+    fa.A1 = a1; fa.S_in = Sp1;
+    fa.qw = reinterpret_cast<const uint32_t*>(qgu.data_ptr<int32_t>()); fa.qoff = qoff.data_ptr<int64_t>();
+    fa.scales = reinterpret_cast<const __half*>(scales.data_ptr<at::Half>());
+    fa.sv = sv.data_ptr<uint8_t>(); fa.su = su.data_ptr<uint8_t>();
+    fa.sorted_ids = sid; fa.expert_ids = eid; fa.ntpp = ntpp.data_ptr<int32_t>();
+    fa.A2 = a2; fa.S_out = Sp2; fa.nsat = ns;
+    fa.num_valid = nv; fa.pad = (int)pad; fa.cb = (float)cb;
+    hipLaunchKernelGGL(k_hpf4_gemm0_fused_swiglu_inter_shsu, dim3(640 / BN, P / BM), dim3(256), 0, st, fa, mult, shift);
+  }
+  if (stages & 8) {
+    GemmArgs a;
+    a.A = a2; a.S = Sp2; a.Y = y2;
+    a.qw = reinterpret_cast<const uint32_t*>(qw.data_ptr<int32_t>()); a.qoff = qoff.data_ptr<int64_t>();
+    a.scales = reinterpret_cast<const __half*>(scales.data_ptr<at::Half>()); a.sv = sv.data_ptr<uint8_t>();
+    a.sorted_ids = sid; a.expert_ids = eid; a.ntpp = ntpp.data_ptr<int32_t>();
+    a.num_valid = nv; a.pad = (int)pad; a.cb = (float)cb;
+    hipLaunchKernelGGL((k_hpf2_gemm<1>), dim3(2560 / BN, P / BM), dim3(256), 0, st, a);
+  }
+  auto out = torch::empty({T, 2560}, x.options());
+  if (stages & 16) {
+    hipLaunchKernelGGL(k_hpf2_inv, dim3((P + 255) / 256), dim3(256), 0, st, sid, ntpp.data_ptr<int32_t>(), nv, inv.data_ptr<int32_t>());
+    hipLaunchKernelGGL(k_hpf3_reduce, dim3(T), dim3(320), 0, st, y2, inv.data_ptr<int32_t>(), w.data_ptr<float>(), topk,
+                       reinterpret_cast<__hip_bfloat16*>(out.data_ptr<at::BFloat16>()));
+  }
+  return out;
+}

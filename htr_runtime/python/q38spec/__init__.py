@@ -138,6 +138,52 @@ def q38_filter_logits(logits, idx_mapping, temperature, top_k, top_p, kc=KC, in_
     return torch.where(has_topk[:, None], out_tk, logits)
 
 
+def _mtp_shortlist_enabled():
+    return os.environ.get("HTR_MTP_SHORTLIST") == "1"
+
+
+def _get_mtp_shortlist_policy(model):
+    pol = getattr(model, "_htr_mtp_shortlist_policy", None)
+    if pol is None:
+        from htr.shortlist import make_policy_from_env
+        lm_head = getattr(model, "lm_head", None)
+        cfg = getattr(model, "config", None)
+        vocab_size = int(getattr(cfg, "vocab_size", 0) or (getattr(lm_head, "org_vocab_size", 0) if lm_head is not None else 0))
+        qw = getattr(lm_head, "htr_qweight", None) if lm_head is not None else None
+        padded_v = int(qw.shape[0]) * 16 if (qw is not None and qw.dim() == 3) else None
+        pol = make_policy_from_env(
+            vocab_size,
+            prefix="HTR_MTP",
+            default_cap=65536,
+            default_tail=384,
+            padded_vocab=padded_v,
+        )
+        model._htr_mtp_shortlist_policy = pol if pol is not None else False
+        if pol is not None:
+            _log(
+                f"Q38SPEC HTR_MTP_SHORTLIST active: vcap={pol.vcap} "
+                f"tail=[{pol.tail_v0}..{pol.tail_v1}) vocab={pol.vocab_size} "
+                f"hi_thresh={pol.hi_thresh} graph={pol.graph_enabled}"
+            )
+    return None if pol is False else pol
+
+
+def _compute_draft_logits_maybe_shortlist(model, hidden_states):
+    if _mtp_shortlist_enabled():
+        pol = _get_mtp_shortlist_policy(model)
+        lm_head = getattr(model, "lm_head", None)
+        if pol is not None and lm_head is not None:
+            from htr.shortlist import compute_shortlist_logits
+            lp = getattr(model, "logits_processor", None)
+            scale = float(getattr(lp, "scale", 1.0)) if lp is not None else 1.0
+            sl_logits = compute_shortlist_logits(
+                lm_head, hidden_states, pol, vocab_size=pol.vocab_size, logit_scale=scale
+            )
+            if sl_logits is not None:
+                return sl_logits
+    return model.compute_logits(hidden_states)
+
+
 # ---------------------------------------------------------------- (a) model runner V2
 def _patch_mrv2():
     global _MRV2_PATCHED
@@ -177,11 +223,27 @@ def _patch_mrv2():
             tp.copy_(ss.top_p.gpu[: tp.shape[0]], non_blocking=True)
 
     def sample_draft(self, hidden_states, sample_src_positions, idx_mapping, temperature, seeds, draft_step, draft_logits):
+        filter_on = os.environ.get("Q38SPEC_DRAFT_FILTER") == "1"
         if draft_logits is None:
+            if _mtp_shortlist_enabled():
+                logits = _compute_draft_logits_maybe_shortlist(self.model, hidden_states)
+                return sp_mod.gumbel_sample(
+                    logits, idx_mapping, temperature, seeds, sample_src_positions,
+                    apply_temperature=True, is_drafting=True, logits_cache=None,
+                    use_fp64=self.use_fp64_gumbel)
             return orig_sample(self, hidden_states, sample_src_positions, idx_mapping, temperature, seeds, draft_step,
                                draft_logits)
         tk, tp = _bufs(self)
-        logits = self.model.compute_logits(hidden_states)
+        logits = _compute_draft_logits_maybe_shortlist(self.model, hidden_states)
+        if not filter_on:
+            sampled = sp_mod.gumbel_sample(
+                logits, idx_mapping, temperature, seeds, sample_src_positions,
+                apply_temperature=True, is_drafting=True, logits_cache=draft_logits, logits_cache_col=draft_step,
+                use_fp64=self.use_fp64_gumbel)
+            if self.draft_watermarker is not None:
+                sampled = self.draft_watermarker.sample(logits, sampled, idx_mapping, temperature)
+            self._maybe_predict_acceptance(logits, idx_mapping, draft_step)
+            return sampled
         if (
             _q38_filter_gumbel_fused_enabled()
             and self.draft_watermarker is None
@@ -288,14 +350,17 @@ def make_filtered_sampler(mod, apply_top_k_top_p):
 
 def register():
     global _PATCHED
-    if _PATCHED or os.environ.get("Q38SPEC_DRAFT_FILTER") != "1":
+    want_filter = os.environ.get("Q38SPEC_DRAFT_FILTER") == "1"
+    want_shortlist = _mtp_shortlist_enabled()
+    if _PATCHED or (not want_filter and not want_shortlist):
         return
     try:
         _patch_mrv2()
     except Exception as e:  # fail loudly in the log; the Q2 gate then fails the arm
         _log(f"Q38SPEC draft_filter MRV2 PATCH FAILED: {e!r}")
-    from vllm.v1.spec_decode import llm_base_proposer as mod
-    from vllm.v1.sample.ops.topk_topp_sampler import apply_top_k_top_p
-    mod.compute_probs_and_sample_next_token = make_filtered_sampler(mod, apply_top_k_top_p)
+    if want_filter:
+        from vllm.v1.spec_decode import llm_base_proposer as mod
+        from vllm.v1.sample.ops.topk_topp_sampler import apply_top_k_top_p
+        mod.compute_probs_and_sample_next_token = make_filtered_sampler(mod, apply_top_k_top_p)
+        _log("Q38SPEC draft_filter PATCHED llm_base_proposer.compute_probs_and_sample_next_token")
     _PATCHED = True
-    _log("Q38SPEC draft_filter PATCHED llm_base_proposer.compute_probs_and_sample_next_token")

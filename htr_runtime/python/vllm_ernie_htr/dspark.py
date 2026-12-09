@@ -404,6 +404,24 @@ class Ernie5_5DSparkForCausalLM(nn.Module):
         self.lm_head: Ernie5_5ParallelLMHead | None = None
         self.logits_processor = LogitsProcessor(self.config.vocab_size)
         self.logits_processor.head_dtype = None
+        # Opt-in ERNIE_DSPARK_SHORTLIST=1: 0-RAM H128-aligned 65K+tail vocab shortlist
+        from htr.shortlist import make_policy_from_env
+        self.shortlist_policy = make_policy_from_env(
+            int(self.config.vocab_size),
+            prefix="ERNIE_DSPARK",
+            default_cap=65536,
+            default_tail=512,
+        )
+        if self.shortlist_policy is not None:
+            logger.info(
+                "ERNIE_DSPARK_SHORTLIST active: vcap=%d tail=[%d..%d) vocab=%d hi_thresh=%d graph=%s",
+                self.shortlist_policy.vcap,
+                self.shortlist_policy.tail_v0,
+                self.shortlist_policy.tail_v1,
+                self.shortlist_policy.vocab_size,
+                self.shortlist_policy.hi_thresh,
+                self.shortlist_policy.graph_enabled,
+            )
         patch_dspark_sample_logits()
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
@@ -440,7 +458,26 @@ class Ernie5_5DSparkForCausalLM(nn.Module):
 
     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:
         # Multimax is applied AFTER Markov bias in postprocess_draft_logits
-        return self.logits_processor(self.lm_head, self.model.norm(hidden_states))
+        normed = self.model.norm(hidden_states)
+        pol = getattr(self, "shortlist_policy", None)
+        if pol is not None and self.lm_head is not None:
+            from htr.shortlist import compute_shortlist_logits
+            sl_logits = compute_shortlist_logits(
+                self.lm_head,
+                normed,
+                pol,
+                vocab_size=int(self.config.vocab_size),
+                logit_scale=float(getattr(self.logits_processor, "scale", 1.0)),
+            )
+            if sl_logits is not None:
+                return sl_logits
+        return self.logits_processor(self.lm_head, normed)
+
+    def observe_shortlist_tokens(self, req_ids, token_ids) -> None:
+        """Update per-request 32-token CJK/multilingual sliding hi_mask (CPU-only, zero GPU sync)."""
+        pol = getattr(self, "shortlist_policy", None)
+        if pol is not None:
+            pol.observe_batch(req_ids, token_ids)
 
     def postprocess_draft_logits(self, logits: torch.Tensor) -> torch.Tensor:
         neg_inf = logits.isneginf()

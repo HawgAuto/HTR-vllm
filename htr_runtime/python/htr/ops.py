@@ -95,6 +95,9 @@ _DPW_V2_MOD = None
 K5_4X4_PREFILL = os.environ.get("HTR_K5_4X4_PREFILL", "1") == "1"
 K5_UNSPLIT_DECODE = os.environ.get("HTR_K5_UNSPLIT_DECODE", "1") == "1"
 LMHEAD_K4_NS1 = os.environ.get("HTR_LMHEAD_K4_NS1", "1") == "1"
+# Opt-in: single-pass K=5 F16-WMMA for M=5..16 + 4-col MALL swizzle for bm<=128
+LMHEAD_K5_NS1 = os.environ.get("HTR_LMHEAD_K5_NS1", "0") == "1"
+MALL_SWIZZLE_COLS = int(os.environ.get("HTR_MALL_SWIZZLE", "0"))
 _LMHEAD_K4_MOD = False
 K5_4X4_MIN_M = int(os.environ.get("HTR_K5_4X4_MIN_M", "257"))
 K5_4X4_MAX_M = int(os.environ.get("HTR_K5_4X4_MAX_M", "8192"))
@@ -211,6 +214,19 @@ def _linear_impl(x2, qweight, scales, su, sv, bias):
     if M == 0:
         return x2.new_empty((0, mt * 16))
     if (
+        LMHEAD_K5_NS1
+        and 5 <= M <= 16
+        and x2.dtype == torch.bfloat16
+        and qweight.shape[2] == 40
+        and mt >= 512
+        and (mt % 8) == 0
+        and (bias is None or bias.dtype == torch.bfloat16)
+    ):
+        _k5m = _get_k5_4x4_mod()
+        if _k5m is not None and hasattr(_k5m, "lmhead_k5_wmma_ns1"):
+            xt, xs, tok = E.prologue(x2, su)
+            return _k5m.lmhead_k5_wmma_ns1(qweight, xt, xs, tok, scales, float(CB), sv, bias)
+    if (
         K5_UNSPLIT_DECODE
         and 2 <= M <= 16
         and x2.dtype == torch.bfloat16
@@ -322,6 +338,10 @@ def _linear_impl(x2, qweight, scales, su, sv, bias):
         if _k5m is not None:
             _xt, _tok = _k5m.prologue_b16_m256(x2, su)
             _bm = 128 if M > 3584 else 256
+            if MALL_SWIZZLE_COLS > 0:
+                return _k5m.dense_prefill_wmma_unsplit(
+                    qweight, _xt, _tok, scales, float(CB), sv, bias, _bm, None, MALL_SWIZZLE_COLS
+                )
             return _k5m.dense_prefill_wmma_unsplit(qweight, _xt, _tok, scales, float(CB), sv, bias, _bm)
     if M > GEMV_MAX_M and PREFILL == "w":
         # Prefill: dequantize this weight to BF16 for the duration of the call, then the vendor BF16 GEMM. No

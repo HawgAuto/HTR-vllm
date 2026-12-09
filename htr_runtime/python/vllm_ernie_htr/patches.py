@@ -151,6 +151,58 @@ def _patch_rocm_paged_mqa_logits_triton() -> None:
     _rocm_fp8_paged_mqa_logits_fast._ernie5_gfx1151_triton = True  # type: ignore[attr-defined]
     rmod.rocm_fp8_paged_mqa_logits = _rocm_fp8_paged_mqa_logits_fast
 
+    # Opt-in ERNIE_INDEXER_NOBIN0=1: 2-pass sampled-anchor nobin0 radix top-K (K<=2048)
+    # Replaces aiter top_k_per_row_{decode,prefill} + eliminates separate _localize_aiter_prefill_topk!
+    # Silicon-gated on rows >= 32 (40-CU saturation: 1.57x-3.28x win) or W <= 48000 (2.03x win at 16K)!
+    if os.environ.get("ERNIE_INDEXER_NOBIN0", "0") == "1":
+        orig_tk_dec = getattr(rmod, "_launch_aiter_top_k_per_row_decode", None)
+        if orig_tk_dec is not None and not getattr(orig_tk_dec, "_ernie5_nobin0", False):
+            @functools.wraps(orig_tk_dec)
+            def _launch_topk_decode_nobin0(top_k_per_row_decode, logits, seq_lens, indices, topk_tokens):
+                import torch
+                if (
+                    not (getattr(rmod, "_ON_GFX950", False) or getattr(rmod, "_ON_GFX942", False))
+                    and logits.is_cuda
+                    and logits.dtype == torch.float32
+                    and indices.dtype == torch.int32
+                    and 1 <= int(topk_tokens) <= 2048
+                    and (logits.shape[0] >= 32 or logits.shape[1] <= 48000)
+                ):
+                    from .fast_ops import get_dsa_attn
+                    ext = get_dsa_attn()
+                    if ext is not None and hasattr(ext, "dsa_topk_per_row_decode"):
+                        ext.dsa_topk_per_row_decode(logits, seq_lens, indices, int(topk_tokens))
+                        return
+                return orig_tk_dec(top_k_per_row_decode, logits, seq_lens, indices, topk_tokens)
+
+            _launch_topk_decode_nobin0._ernie5_nobin0 = True  # type: ignore[attr-defined]
+            rmod._launch_aiter_top_k_per_row_decode = _launch_topk_decode_nobin0
+
+        orig_tk_pref = getattr(rmod, "_launch_aiter_top_k_per_row_prefill", None)
+        if orig_tk_pref is not None and not getattr(orig_tk_pref, "_ernie5_nobin0", False):
+            @functools.wraps(orig_tk_pref)
+            def _launch_topk_prefill_nobin0(top_k_per_row_prefill, logits, row_starts, row_ends, indices, topk_tokens):
+                import torch
+                if (
+                    not (getattr(rmod, "_ON_GFX950", False) or getattr(rmod, "_ON_GFX942", False))
+                    and logits.is_cuda
+                    and logits.dtype == torch.float32
+                    and indices.dtype == torch.int32
+                    and 1 <= int(topk_tokens) <= 2048
+                    and (logits.shape[0] >= 32 or logits.shape[1] <= 48000)
+                ):
+                    from .fast_ops import get_dsa_attn
+                    ext = get_dsa_attn()
+                    if ext is not None and hasattr(ext, "dsa_topk_per_row_prefill"):
+                        ext.dsa_topk_per_row_prefill(
+                            logits, row_starts, row_ends, indices, int(topk_tokens), True
+                        )
+                        return
+                return orig_tk_pref(top_k_per_row_prefill, logits, row_starts, row_ends, indices, topk_tokens)
+
+            _launch_topk_prefill_nobin0._ernie5_nobin0 = True  # type: ignore[attr-defined]
+            rmod._launch_aiter_top_k_per_row_prefill = _launch_topk_prefill_nobin0
+
     _orig_max_dec = getattr(rmod, "_max_decode_logits_rows", None)
     if _orig_max_dec is not None and not getattr(_orig_max_dec, "_ernie5_max_decode_rows_patched", False):
         @functools.wraps(_orig_max_dec)
