@@ -98,6 +98,52 @@ LMHEAD_K4_NS1 = os.environ.get("HTR_LMHEAD_K4_NS1", "1") == "1"
 # Opt-in: single-pass K=5 F16-WMMA for M=5..16 + 4-col MALL swizzle for bm<=128
 LMHEAD_K5_NS1 = os.environ.get("HTR_LMHEAD_K5_NS1", "0") == "1"
 MALL_SWIZZLE_COLS = int(os.environ.get("HTR_MALL_SWIZZLE", "0"))
+K5_W32SOA = os.environ.get("HTR_K5_W32SOA", "0") == "1"
+# Byte ranges [base_ptr, end_ptr) of K=5 tensors repacked in-place to Wave32-SoA [mt, nt/4, 5, 32]
+# so both full tensors (e.g. lm_head) and zero-copy mt-slices (e.g. shortlist [:4096]) auto-dispatch.
+_W32SOA_RANGES: list[tuple[int, int]] = []
+
+
+def is_k5_w32soa(qweight: torch.Tensor) -> bool:
+    if not _W32SOA_RANGES:
+        return False
+    p = qweight.data_ptr()
+    e = p + qweight.numel() * qweight.element_size()
+    for lo, hi in _W32SOA_RANGES:
+        if lo <= p and e <= hi:
+            return True
+    return False
+
+
+def maybe_repack_k5_w32soa(qweight: torch.Tensor, *, min_mt: int = 4096, min_nt: int = 160) -> bool:
+    """In-place bit-exact repack of eligible K=5 tensors (K_in >= 2560) to Wave32-SoA [mt, nt/4, 5, 32]."""
+    if not K5_W32SOA:
+        return False
+    if is_k5_w32soa(qweight):
+        return True
+    if (
+        not qweight.is_cuda
+        or not qweight.is_contiguous()
+        or qweight.storage_offset() != 0
+        or qweight._base is not None
+        or qweight.dim() != 3
+        or qweight.shape[2] != 40
+        or qweight.shape[0] < min_mt
+        or qweight.shape[1] < min_nt
+        or (qweight.shape[0] % 8) != 0
+        or (qweight.shape[1] % 4) != 0
+        or torch.cuda.is_current_stream_capturing()
+    ):
+        return False
+    _k5m = _get_k5_4x4_mod()
+    if _k5m is None or not hasattr(_k5m, "repack_k5_w32soa_inplace"):
+        return False
+    _k5m.repack_k5_w32soa_inplace(qweight, 0)
+    lo = qweight.data_ptr()
+    hi = lo + qweight.numel() * qweight.element_size()
+    _W32SOA_RANGES.append((lo, hi))
+    print(f"HTR_K5_W32SOA_ACTIVE shape={tuple(qweight.shape)} (in-place, 0 extra VRAM)", flush=True)
+    return True
 _LMHEAD_K4_MOD = False
 K5_4X4_MIN_M = int(os.environ.get("HTR_K5_4X4_MIN_M", "257"))
 K5_4X4_MAX_M = int(os.environ.get("HTR_K5_4X4_MAX_M", "8192"))
@@ -213,6 +259,20 @@ def _linear_impl(x2, qweight, scales, su, sv, bias):
     mt, nt = qweight.shape[0], qweight.shape[1]
     if M == 0:
         return x2.new_empty((0, mt * 16))
+    if K5_W32SOA and qweight.shape[2] == 40 and mt >= 4096 and nt >= 160:
+        maybe_repack_k5_w32soa(qweight)
+    if (
+        is_k5_w32soa(qweight)
+        and x2.dtype == torch.bfloat16
+        and qweight.shape[2] == 40
+        and (mt % 8) == 0
+        and (nt % 4) == 0
+        and (bias is None or bias.dtype == torch.bfloat16)
+    ):
+        _k5m = _get_k5_4x4_mod()
+        if _k5m is not None and hasattr(_k5m, "gemv_k5_w32soa_epi"):
+            xt, xs, tok = E.prologue(x2, su)
+            return _k5m.gemv_k5_w32soa_epi(qweight, xt, xs, tok, scales, float(CB), sv, bias)
     if (
         LMHEAD_K5_NS1
         and 5 <= M <= 16

@@ -288,6 +288,7 @@ class Ernie5_5HTRRoutedExperts(nn.Module):
         self.register_buffer("su", torch.empty(num_experts * SU_STRIDE, dtype=torch.uint8))
         self.register_buffer("sv", torch.empty(num_experts * SV_STRIDE, dtype=torch.uint8))
         self._su13_loaded: set[int] = set()
+        self._shared_su_layer: bool | None = None
 
     def load_expert_tensor(self, expert_id: int, role_name: str, leaf: str, tensor: torch.Tensor) -> None:
         role = {"w1": 0, "w3": 1, "w2": 2}[role_name]
@@ -371,16 +372,32 @@ class Ernie5_5HTRRoutedExperts(nn.Module):
         else:
             bmw = 32 if T <= 128 else 128
         nt_use = HPF5_NT
-        return _hpf5().hpf5_ernie_forward(
-            x, ids32, w32,
-            self.qw, self.qoff, self.scales, self.su, self.sv,
-            _cbscale(), self.K, self.spad, self.num_experts,
-            s["sorted_ids"][:Pmax], s["expert_ids"][: Pmax // 16], s["ntpp"],
-            s["grp_y"][: Pmax // 16], s["grp_nblk"][: Pmax // 16], s["grp_cnt"],
-            s["A_buf"][:Pmax], s["Y_buf"][:Pmax], s["S_buf"][:Pmax],
-            s["inv_buf"][:nv], s["nsat"],
-            bmw, nt_use,
-        )
+        if self._shared_su_layer is None:
+            su_mat = self.su.view(self.num_experts, SU_STRIDE)[:, : (MOE_H // 8)]
+            self._shared_su_layer = bool(torch.equal(su_mat, su_mat[0:1].expand_as(su_mat)))
+        hpf5_mod = _hpf5()
+        try:
+            return hpf5_mod.hpf5_ernie_forward(
+                x, ids32, w32,
+                self.qw, self.qoff, self.scales, self.su, self.sv,
+                _cbscale(), self.K, self.spad, self.num_experts,
+                s["sorted_ids"][:Pmax], s["expert_ids"][: Pmax // 16], s["ntpp"],
+                s["grp_y"][: Pmax // 16], s["grp_nblk"][: Pmax // 16], s["grp_cnt"],
+                s["A_buf"][:Pmax], s["Y_buf"][:Pmax], s["S_buf"][:Pmax],
+                s["inv_buf"][:nv], s["nsat"],
+                bmw, nt_use, self._shared_su_layer,
+            )
+        except TypeError:
+            return hpf5_mod.hpf5_ernie_forward(
+                x, ids32, w32,
+                self.qw, self.qoff, self.scales, self.su, self.sv,
+                _cbscale(), self.K, self.spad, self.num_experts,
+                s["sorted_ids"][:Pmax], s["expert_ids"][: Pmax // 16], s["ntpp"],
+                s["grp_y"][: Pmax // 16], s["grp_nblk"][: Pmax // 16], s["grp_cnt"],
+                s["A_buf"][:Pmax], s["Y_buf"][:Pmax], s["S_buf"][:Pmax],
+                s["inv_buf"][:nv], s["nsat"],
+                bmw, nt_use,
+            )
 
     def _prefill_tiled(
         self, x: torch.Tensor, ids32: torch.Tensor, w32: torch.Tensor

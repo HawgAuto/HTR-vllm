@@ -3567,15 +3567,33 @@ void repack_k5_w32soa_inplace(torch::Tensor qw, int64_t inverse) {
                      reinterpret_cast<uint32_t*>(qw.data_ptr()), mt, nt, (int)inverse);
 }
 
+static inline void launch_k5_w32soa_chunk(
+    const uint32_t* qp, const _Float16* xp, const float* xsp, const float* tokp,
+    const __half* scp, float cb, const uint8_t* svp, const uint16_t* bp,
+    uint16_t* yp, int mt, int nt, int M_chunk, hipStream_t s) {
+  const dim3 grid(mt / 8);
+  switch (M_chunk) {
+    case 1: hipLaunchKernelGGL(k_gemv_k5_w32soa_ns1_128_w8<1>, grid, dim3(256), 0, s, qp, xp, xsp, tokp, scp, cb, svp, bp, yp, mt, nt); break;
+    case 2: hipLaunchKernelGGL(k_gemv_k5_w32soa_ns1_128_w8<2>, grid, dim3(256), 0, s, qp, xp, xsp, tokp, scp, cb, svp, bp, yp, mt, nt); break;
+    case 3: hipLaunchKernelGGL(k_gemv_k5_w32soa_ns1_128_w8<3>, grid, dim3(256), 0, s, qp, xp, xsp, tokp, scp, cb, svp, bp, yp, mt, nt); break;
+    case 4: hipLaunchKernelGGL(k_gemv_k5_w32soa_ns1_128_w8<4>, grid, dim3(256), 0, s, qp, xp, xsp, tokp, scp, cb, svp, bp, yp, mt, nt); break;
+    case 5: hipLaunchKernelGGL(k_gemv_k5_w32soa_ns1_128_w8<5>, grid, dim3(256), 0, s, qp, xp, xsp, tokp, scp, cb, svp, bp, yp, mt, nt); break;
+    case 6: hipLaunchKernelGGL(k_gemv_k5_w32soa_ns1_128_w8<6>, grid, dim3(256), 0, s, qp, xp, xsp, tokp, scp, cb, svp, bp, yp, mt, nt); break;
+    case 7: hipLaunchKernelGGL(k_gemv_k5_w32soa_ns1_128_w8<7>, grid, dim3(256), 0, s, qp, xp, xsp, tokp, scp, cb, svp, bp, yp, mt, nt); break;
+    case 8: hipLaunchKernelGGL(k_gemv_k5_w32soa_ns1_128_w8<8>, grid, dim3(256), 0, s, qp, xp, xsp, tokp, scp, cb, svp, bp, yp, mt, nt); break;
+    default: TORCH_CHECK(false, "invalid M_chunk");
+  }
+}
+
 void gemv_k5_w32soa_ns1(
     torch::Tensor qw, torch::Tensor xt, torch::Tensor xs, torch::Tensor tok,
     torch::Tensor scales, double cb, torch::Tensor sv,
     c10::optional<torch::Tensor> bias_opt, torch::Tensor y) {
   const int mt = (int)qw.size(0), nt = (int)qw.size(1), M = (int)xt.size(0);
-  TORCH_CHECK((mt & 7) == 0 && (nt & 3) == 0 && (M == 1 || M == 4 || M == 5 || M == 8));
+  TORCH_CHECK((mt & 7) == 0 && (nt & 3) == 0 && M >= 0);
+  if (M == 0) return;
   const uint16_t* bp = bias_opt.has_value() ? reinterpret_cast<const uint16_t*>(bias_opt->data_ptr()) : nullptr;
   hipStream_t s = at::hip::getCurrentHIPStream().stream();
-  const dim3 grid(mt / 8);
   const auto* qp = reinterpret_cast<const uint32_t*>(qw.data_ptr());
   const auto* xp = reinterpret_cast<const _Float16*>(xt.data_ptr());
   const auto* xsp = xs.data_ptr<float>();
@@ -3583,10 +3601,22 @@ void gemv_k5_w32soa_ns1(
   const auto* scp = reinterpret_cast<const __half*>(scales.data_ptr());
   const auto* svp = sv.data_ptr<uint8_t>();
   auto* yp = reinterpret_cast<uint16_t*>(y.data_ptr());
-  if (M == 1)      hipLaunchKernelGGL(k_gemv_k5_w32soa_ns1_128_w8<1>, grid, dim3(256), 0, s, qp, xp, xsp, tokp, scp, (float)cb, svp, bp, yp, mt, nt);
-  else if (M == 4) hipLaunchKernelGGL(k_gemv_k5_w32soa_ns1_128_w8<4>, grid, dim3(256), 0, s, qp, xp, xsp, tokp, scp, (float)cb, svp, bp, yp, mt, nt);
-  else if (M == 5) hipLaunchKernelGGL(k_gemv_k5_w32soa_ns1_128_w8<5>, grid, dim3(256), 0, s, qp, xp, xsp, tokp, scp, (float)cb, svp, bp, yp, mt, nt);
-  else if (M == 8) hipLaunchKernelGGL(k_gemv_k5_w32soa_ns1_128_w8<8>, grid, dim3(256), 0, s, qp, xp, xsp, tokp, scp, (float)cb, svp, bp, yp, mt, nt);
+  const int n = nt * 16, m = mt * 16;
+  for (int r0 = 0; r0 < M; r0 += 8) {
+    const int mc = (M - r0) < 8 ? (M - r0) : 8;
+    launch_k5_w32soa_chunk(qp, xp + (size_t)r0 * n, xsp + r0, tokp + r0,
+                           scp, (float)cb, svp, bp, yp + (size_t)r0 * m, mt, nt, mc, s);
+  }
+}
+
+torch::Tensor gemv_k5_w32soa_epi(
+    torch::Tensor qw, torch::Tensor xt, torch::Tensor xs, torch::Tensor tok,
+    torch::Tensor scales, double cb, torch::Tensor sv,
+    c10::optional<torch::Tensor> bias_opt) {
+  const int mt = (int)qw.size(0), M = (int)xt.size(0);
+  auto y = torch::empty({M, mt * 16}, xt.options().dtype(torch::kBFloat16));
+  gemv_k5_w32soa_ns1(qw, xt, xs, tok, scales, cb, sv, bias_opt, y);
+  return y;
 }
 
 void gemv_k5_unsplit_ns1_bench(
@@ -3614,6 +3644,7 @@ void gemv_k5_unsplit_ns1_bench(
 PYBIND11_MODULE(ernie_k5_sp_prefill, m) {
   m.def("repack_k5_w32soa_inplace", &repack_k5_w32soa_inplace);
   m.def("gemv_k5_w32soa_ns1", &gemv_k5_w32soa_ns1);
+  m.def("gemv_k5_w32soa_epi", &gemv_k5_w32soa_epi);
   m.def("gemv_k5_unsplit_ns1_bench", &gemv_k5_unsplit_ns1_bench);
 
   m.def("repack_k5_packed", &repack_k5_packed);

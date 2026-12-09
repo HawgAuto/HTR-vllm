@@ -154,6 +154,13 @@ def htr_shortlist_linear(
     from . import ops as htr_ops
 
     M = x2.shape[0]
+    # If HTR_K5_W32SOA=1, repack full base lm_head qweight BEFORE slicing so full & shortlist share layout
+    try:
+        import htr.ops as _htr_ops
+        if _htr_ops.K5_W32SOA:
+            _htr_ops.maybe_repack_k5_w32soa(qweight)
+    except Exception:
+        pass
     mt_cap = vcap // 16
     y_head = htr_ops._linear_impl(
         x2,

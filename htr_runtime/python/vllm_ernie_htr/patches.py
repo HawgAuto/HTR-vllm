@@ -1904,6 +1904,23 @@ def htr_k5sp_linear_pre_prologued(xt, xs, tok, qweight, scales, sv, bias=None, a
     wmma_min_m, use_ns1_tall, ns1_min_mt, m4_max_ns = _get_k5sp_cfg()
     from .fast_ops import get_k5_sp_prefill
     sp_ext = get_k5_sp_prefill()
+    if htr_ops.K5_W32SOA and mt >= 4096 and nt >= 160 and qweight.shape[2] == 40:
+        htr_ops.maybe_repack_k5_w32soa(qweight)
+    if (
+        htr_ops.is_k5_w32soa(qweight)
+        and sp_ext is not None
+        and hasattr(sp_ext, "gemv_k5_w32soa_epi")
+        and qweight.shape[2] == 40
+        and (mt % 8) == 0
+        and (nt % 4) == 0
+    ):
+        out_w32 = sp_ext.gemv_k5_w32soa_epi(
+            qweight, xt, xs, tok, scales, float(htr_ops.CB), sv, bias
+        )
+        if accum_out is not None:
+            accum_out.add_(out_w32)
+            return accum_out
+        return out_w32
     if qweight.data_ptr() not in _REPACKED_K5_PTRS:
         # Unsplit qw [mt, nt, 40]: zero-repack full-speed decode + concurrent T=9..16 GEMV + v28 4x4 WMMA prefill!
         if (
@@ -1991,6 +2008,17 @@ def _patch_htr_linear_for_repacked_k5() -> None:
                 and (qweight.shape[0] % 8) == 0
             ):
                 mt = qweight.shape[0]
+                nt = qweight.shape[1]
+                if htr_ops.K5_W32SOA and mt >= 4096 and nt >= 160:
+                    htr_ops.maybe_repack_k5_w32soa(qweight)
+                if htr_ops.is_k5_w32soa(qweight) and (nt % 4) == 0:
+                    from .fast_ops import get_k5_sp_prefill
+                    sp_ext = get_k5_sp_prefill()
+                    if sp_ext is not None and hasattr(sp_ext, "gemv_k5_w32soa_epi"):
+                        xt, xs, tok = htr_ops.ext().prologue(x2, su)
+                        return sp_ext.gemv_k5_w32soa_epi(
+                            qweight, xt, xs, tok, scales, float(htr_ops.CB), sv, bias
+                        )
                 if _USE_K5_UNSPLIT_FAST and _use_k5_unsplit_gemv(M, mt):
                     from .fast_ops import get_k5_sp_prefill
                     sp_ext = get_k5_sp_prefill()
