@@ -1,3 +1,8 @@
+> [!WARNING]
+> **DEPRECATED.** This repository is no longer actively developed.
+> ERNIE-5.5 serving on Strix Halo has moved to **[HawgAuto/HTR-Loom-Serve](https://github.com/HawgAuto/HTR-Loom-Serve)**, a native C++ server (no Docker/PyTorch) with faster prefill, about 4x faster boot and lower RAM use.
+> Note: HTR-Loom-Serve's decode at B=4/B=8 is currently still slower than this vLLM fork, so this code remains here for reference and for decode-heavy batch workloads.
+
 # vLLM HTR — v0.3.2
 
 Unified zero-overlay native HTR serving for **AMD Strix Halo / `gfx1151` (Radeon 8060S, 128 GB unified memory)**, serving both **[ERNIE-5.5-Flash-Preview-HTR v3](https://huggingface.co/hstolte/ERNIE-5.5-Flash-Preview-HTR)** (`558.4 GiB -> 101.87 GiB` + `5.14 GiB` K2 DSpark `draft/`) and **[Qwen3.8-Flash-Next-HTR](https://huggingface.co/hstolte/Qwen3.8-Flash-Next-HTR)** — paired with **[HTR v0.3.0](https://github.com/HawgAuto/HTR/releases/tag/v0.3.0)**.
